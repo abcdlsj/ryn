@@ -1,0 +1,436 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/abcdlsj/ryn/protocol/schema.json",
+  "title": "ryn stdio JSON-RPC 2.0 Protocol Schema",
+  "description": "Versioned newline-delimited JSON-RPC 2.0 wire protocol for `ryn serve --stdio`.",
+  "version": "1.0.0",
+  "protocol": "ryn-stdio-jsonrpc-2.0",
+  "methods": {
+    "probe": {
+      "description": "Sessionless discovery of installed provider CLIs and their capabilities.",
+      "params": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "provider": { "$ref": "#/$defs/Provider" },
+          "command": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      },
+      "result": {
+        "type": "array",
+        "items": { "$ref": "#/$defs/ProbeResult" }
+      }
+    },
+    "session.open": {
+      "description": "Validate configuration and capabilities (refuse-on-open) and open a new Session.",
+      "params": { "$ref": "#/$defs/SessionOpenParams" },
+      "result": { "$ref": "#/$defs/SessionOpenResult" }
+    },
+    "turn.start": {
+      "description": "Start a turn on an open session. Emits `event` notifications until `turn_completed` or `error`.",
+      "params": { "$ref": "#/$defs/TurnStartParams" },
+      "result": { "$ref": "#/$defs/TurnStartResult" }
+    },
+    "turn.steer": {
+      "description": "Steer an active turn in-flight (honestly rejected if unsupported or no active turn).",
+      "params": { "$ref": "#/$defs/TurnTextParams" },
+      "result": { "$ref": "#/$defs/ControlResult" }
+    },
+    "turn.deliver": {
+      "description": "Steer if supported and active; otherwise queue text for the next turn.",
+      "params": { "$ref": "#/$defs/TurnTextParams" },
+      "result": { "$ref": "#/$defs/ControlResult" }
+    },
+    "turn.abort": {
+      "description": "Abort the currently active turn.",
+      "params": { "$ref": "#/$defs/SessionIDParams" },
+      "result": { "$ref": "#/$defs/ControlResult" }
+    },
+    "session.compact": {
+      "description": "Trigger manual context compaction when idle (honestly rejected if unsupported).",
+      "params": { "$ref": "#/$defs/SessionIDParams" },
+      "result": { "$ref": "#/$defs/ControlResult" }
+    },
+    "session.reset": {
+      "description": "Reset session state and clear persisted session record.",
+      "params": { "$ref": "#/$defs/SessionIDParams" },
+      "result": { "$ref": "#/$defs/OKResult" }
+    },
+    "session.close": {
+      "description": "Close an open session (gracefully by default) and return final session metrics.",
+      "params": { "$ref": "#/$defs/SessionCloseParams" },
+      "result": { "$ref": "#/$defs/SessionCloseResult" }
+    }
+  },
+  "notifications": {
+    "event": {
+      "description": "Unified, trace-attributed normalized Event emitted during an active turn.",
+      "params": { "$ref": "#/$defs/Event" }
+    }
+  },
+  "$defs": {
+    "JSONRPCRequest": {
+      "type": "object",
+      "required": ["jsonrpc", "id", "method"],
+      "properties": {
+        "jsonrpc": { "const": "2.0" },
+        "id": { "type": ["string", "integer"] },
+        "method": {
+          "type": "string",
+          "enum": [
+            "probe",
+            "session.open",
+            "turn.start",
+            "turn.steer",
+            "turn.deliver",
+            "turn.abort",
+            "session.compact",
+            "session.reset",
+            "session.close"
+          ]
+        },
+        "params": { "type": "object" }
+      }
+    },
+    "JSONRPCResponse": {
+      "type": "object",
+      "required": ["jsonrpc", "id"],
+      "properties": {
+        "jsonrpc": { "const": "2.0" },
+        "id": { "type": ["string", "integer", "null"] },
+        "result": {},
+        "error": { "$ref": "#/$defs/JSONRPCError" }
+      }
+    },
+    "JSONRPCNotification": {
+      "type": "object",
+      "required": ["jsonrpc", "method", "params"],
+      "properties": {
+        "jsonrpc": { "const": "2.0" },
+        "method": { "const": "event" },
+        "params": { "$ref": "#/$defs/Event" }
+      }
+    },
+    "JSONRPCError": {
+      "type": "object",
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "type": "integer" },
+        "message": { "type": "string" },
+        "data": { "$ref": "#/$defs/ErrorData" }
+      }
+    },
+    "ErrorData": {
+      "type": "object",
+      "properties": {
+        "code": { "$ref": "#/$defs/ErrorCode" },
+        "provider": { "$ref": "#/$defs/Provider" },
+        "op": { "type": "string" },
+        "message": { "type": "string" },
+        "status": { "$ref": "#/$defs/ControlStatus" },
+        "reason": { "type": "string" }
+      }
+    },
+    "Provider": {
+      "type": "string",
+      "enum": ["pi", "claude", "codex", "agy", "acp"]
+    },
+    "SystemPromptMode": {
+      "type": "string",
+      "enum": ["replace", "append", "inline_first_turn"]
+    },
+    "Capabilities": {
+      "type": "object",
+      "required": [
+        "system_prompt_mode",
+        "resume",
+        "steer",
+        "abort",
+        "compact",
+        "token_usage",
+        "model_strict_check",
+        "effort",
+        "isolation"
+      ],
+      "properties": {
+        "system_prompt_mode": { "$ref": "#/$defs/SystemPromptMode" },
+        "resume": { "type": "boolean" },
+        "steer": { "type": "boolean" },
+        "abort": { "type": "boolean" },
+        "compact": { "type": "boolean" },
+        "token_usage": { "type": "boolean" },
+        "model_strict_check": { "type": "boolean" },
+        "effort": { "type": "boolean" },
+        "isolation": { "type": "boolean" }
+      }
+    },
+    "IsolationMode": {
+      "type": "string",
+      "enum": ["inherit_host", "isolated"]
+    },
+    "IsolationConfig": {
+      "type": "object",
+      "properties": {
+        "mode": { "$ref": "#/$defs/IsolationMode" },
+        "base_dir": { "type": "string" }
+      }
+    },
+    "GuardrailsConfig": {
+      "type": "object",
+      "properties": {
+        "max_tool_calls_per_turn": { "type": "integer", "minimum": 0 },
+        "context_usage_warn_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+        "context_usage_recycle_ratio": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "ErrorCode": {
+      "type": "string",
+      "enum": [
+        "invalid_config",
+        "unsupported_capability",
+        "binary_not_found",
+        "workdir_invalid",
+        "process_start_failed",
+        "process_exited",
+        "protocol_error",
+        "model_mismatch",
+        "resume_failed",
+        "turn_active",
+        "no_active_turn",
+        "budget_exceeded",
+        "aborted",
+        "timeout",
+        "auth_or_upstream"
+      ]
+    },
+    "ControlStatus": {
+      "type": "string",
+      "enum": ["accepted", "queued", "rejected"]
+    },
+    "ControlResult": {
+      "type": "object",
+      "required": ["status"],
+      "properties": {
+        "status": { "$ref": "#/$defs/ControlStatus" },
+        "reason": { "type": "string" }
+      }
+    },
+    "StopReason": {
+      "type": "string",
+      "enum": ["end_turn", "aborted", "budget_exceeded", "timeout", "error"]
+    },
+    "Usage": {
+      "type": "object",
+      "properties": {
+        "input_tokens": { "type": "integer" },
+        "cached_input_tokens": { "type": "integer" },
+        "output_tokens": { "type": "integer" },
+        "reasoning_tokens": { "type": "integer" },
+        "context_window_tokens": { "type": "integer" },
+        "context_ratio": { "type": "number" }
+      }
+    },
+    "EventType": {
+      "type": "string",
+      "enum": [
+        "turn_started",
+        "text_delta",
+        "reasoning_delta",
+        "tool_started",
+        "tool_updated",
+        "tool_ended",
+        "usage",
+        "guardrail",
+        "turn_completed",
+        "error"
+      ]
+    },
+    "Event": {
+      "type": "object",
+      "required": ["seq", "ts", "type", "session_id", "turn_id", "provider"],
+      "properties": {
+        "seq": { "type": "integer", "minimum": 1 },
+        "ts": { "type": "string", "format": "date-time" },
+        "type": { "$ref": "#/$defs/EventType" },
+        "session_id": { "type": "string" },
+        "turn_id": { "type": "string" },
+        "provider": { "$ref": "#/$defs/Provider" },
+        "model": { "type": "string" },
+        "text": { "type": "string" },
+        "tool_call_id": { "type": "string" },
+        "tool_name": { "type": "string" },
+        "tool_input": { "type": "string" },
+        "tool_error": { "type": "string" },
+        "duration_ms": { "type": "integer" },
+        "usage": { "$ref": "#/$defs/Usage" },
+        "stop_reason": { "$ref": "#/$defs/StopReason" },
+        "error_code": { "$ref": "#/$defs/ErrorCode" },
+        "message": { "type": "string" }
+      }
+    },
+    "ToolMetrics": {
+      "type": "object",
+      "required": ["calls", "total_duration_ms"],
+      "properties": {
+        "calls": { "type": "integer" },
+        "errors": { "type": "integer" },
+        "total_duration_ms": { "type": "integer" },
+        "min_duration_ms": { "type": "integer" },
+        "max_duration_ms": { "type": "integer" }
+      }
+    },
+    "TurnMetrics": {
+      "type": "object",
+      "required": ["turn_id", "ttft_ms", "duration_ms", "tool_calls", "usage"],
+      "properties": {
+        "turn_id": { "type": "string" },
+        "ttft_ms": { "type": "integer" },
+        "has_ttft": { "type": "boolean" },
+        "duration_ms": { "type": "integer" },
+        "tool_calls": { "type": "integer" },
+        "tool_errors": { "type": "integer" },
+        "tool_stats": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/ToolMetrics" }
+        },
+        "usage": { "$ref": "#/$defs/Usage" },
+        "stop_reason": { "$ref": "#/$defs/StopReason" },
+        "error_code": { "$ref": "#/$defs/ErrorCode" }
+      }
+    },
+    "SessionMetrics": {
+      "type": "object",
+      "required": ["session_id", "provider", "turns", "total_duration_ms", "total_usage", "last_usage"],
+      "properties": {
+        "session_id": { "type": "string" },
+        "provider": { "$ref": "#/$defs/Provider" },
+        "turns": { "type": "integer" },
+        "total_duration_ms": { "type": "integer" },
+        "avg_ttft_ms": { "type": "integer" },
+        "last_ttft_ms": { "type": "integer" },
+        "total_usage": { "$ref": "#/$defs/Usage" },
+        "last_usage": { "$ref": "#/$defs/Usage" },
+        "tool_calls": { "type": "integer" },
+        "tool_errors": { "type": "integer" },
+        "tool_stats": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/ToolMetrics" }
+        },
+        "steer_count": { "type": "integer" },
+        "abort_count": { "type": "integer" },
+        "compact_count": { "type": "integer" },
+        "retry_count": { "type": "integer" },
+        "error_counts": {
+          "type": "object",
+          "additionalProperties": { "type": "integer" }
+        }
+      }
+    },
+    "ProbeResult": {
+      "type": "object",
+      "required": ["provider", "installed", "capabilities"],
+      "properties": {
+        "provider": { "$ref": "#/$defs/Provider" },
+        "installed": { "type": "boolean" },
+        "resolved_path": { "type": "string" },
+        "version": { "type": "string" },
+        "capabilities": { "$ref": "#/$defs/Capabilities" },
+        "error": { "type": "string" }
+      }
+    },
+    "SessionOpenParams": {
+      "type": "object",
+      "required": ["provider", "work_dir"],
+      "additionalProperties": false,
+      "properties": {
+        "provider": { "$ref": "#/$defs/Provider" },
+        "command": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "work_dir": { "type": "string" },
+        "model": { "type": "string" },
+        "effort": { "type": "string" },
+        "env": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "isolation": { "$ref": "#/$defs/IsolationConfig" },
+        "session_key": { "type": "string" },
+        "session_store_path": { "type": "string" },
+        "guardrails": { "$ref": "#/$defs/GuardrailsConfig" },
+        "record_path": { "type": "string" },
+        "redact_payloads": { "type": "boolean" }
+      }
+    },
+    "SessionOpenResult": {
+      "type": "object",
+      "required": ["session_id", "capabilities"],
+      "properties": {
+        "session_id": { "type": "string" },
+        "capabilities": { "$ref": "#/$defs/Capabilities" }
+      }
+    },
+    "TurnStartParams": {
+      "type": "object",
+      "required": ["session_id", "prompt"],
+      "additionalProperties": false,
+      "properties": {
+        "session_id": { "type": "string" },
+        "system_prompt": { "type": "string" },
+        "prompt": { "type": "string" }
+      }
+    },
+    "TurnStartResult": {
+      "type": "object",
+      "required": ["turn_id"],
+      "properties": {
+        "turn_id": { "type": "string" }
+      }
+    },
+    "TurnTextParams": {
+      "type": "object",
+      "required": ["session_id", "text"],
+      "additionalProperties": false,
+      "properties": {
+        "session_id": { "type": "string" },
+        "text": { "type": "string" }
+      }
+    },
+    "SessionIDParams": {
+      "type": "object",
+      "required": ["session_id"],
+      "additionalProperties": false,
+      "properties": {
+        "session_id": { "type": "string" }
+      }
+    },
+    "SessionCloseParams": {
+      "type": "object",
+      "required": ["session_id"],
+      "additionalProperties": false,
+      "properties": {
+        "session_id": { "type": "string" },
+        "graceful": { "type": "boolean", "default": true },
+        "timeout_ms": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "SessionCloseResult": {
+      "type": "object",
+      "required": ["metrics"],
+      "properties": {
+        "metrics": { "$ref": "#/$defs/SessionMetrics" }
+      }
+    },
+    "OKResult": {
+      "type": "object",
+      "required": ["ok"],
+      "properties": {
+        "ok": { "const": true }
+      }
+    }
+  }
+}
