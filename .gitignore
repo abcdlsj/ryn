@@ -1,0 +1,20 @@
+# Binaries & build outputs
+/bin/
+/dist/
+/ryn
+*.exe
+*.out
+*.test
+coverage.out
+
+# Local recordings & scratch
+*.record.jsonl
+.DS_Store
+
+# SDK local artifacts (Phase 2)
+sdk/ts/node_modules/
+sdk/ts/dist/
+sdk/python/.venv/
+sdk/python/__pycache__/
+sdk/python/*.egg-info/
+sdk/rust/target/
