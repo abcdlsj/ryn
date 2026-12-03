@@ -1,0 +1,14 @@
+# Changelog
+
+All notable changes to `ryn` are documented in this file.
+
+## v0.1.0 - 2026-12-03
+
+Initial Phase 1 release of `ryn`, a minimal, observable Go SDK and stdio JSON-RPC server for driving local Agent CLIs (`codex`, `claude`, `pi`, `agy`, and generic `acp`) through one unified contract.
+
+### Added
+- **Core API & Runtime Foundation (M1)**: Unified `Open` / `Session` / `Turn` / `Event` contract, process-group lifecycle and env hygiene (`proc`), structured observability with trace IDs and redaction (`observability`), JSONL Flight Recorder (`recorder`), and an in-memory fake runtime for deterministic tests (`testing`).
+- **Governance & Session Persistence (M2)**: Host configuration isolation (`isolation`) preventing unintended leakage of host MCPs, hooks, skills, or auto-memory, plus fingerprint-validated file session store (`session`) with resume fallback.
+- **Native CLI Adapters (M3)**: Built-in adapters for `codex` (`app-server --stdio`), `claude` (`-p stream-json`), `pi` (`--mode rpc`), `agy` (`acp`), and generic `acp`, with one-import registration via `adapter/all`.
+- **Wire Protocol & CLI (M4)**: Versioned JSON Schema definitions, `ryn serve --stdio` JSON-RPC 2.0 server (`server`), and the `ryn` CLI (`cmd/ryn`) supporting `probe`, `run`, `inspect`, and `serve`.
+- **Parity & Hardening (M5)**: Real-CLI smoke fixes, adapter parity audit, and `-race` test hardening across all packages.
