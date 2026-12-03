@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,7 +30,62 @@ const (
 	configTimeout     = 15 * time.Second
 	defaultGraceClose = 2 * time.Second
 	stderrTailLimit   = 2048
+
+	// AutoCompactEnv configures agy's internal engine auto-compaction token threshold.
+	AutoCompactEnv = "AGY_CLI_AUTO_COMPACT_OVERRIDE"
+
+	DefaultAutoCompactLight    = 120_000 // hydrogen / flash / haiku / -mini
+	DefaultAutoCompactBalanced = 160_000 // carbon / sonnet / default
+	DefaultAutoCompactFlagship = 200_000 // neon / orchestrator / opus
+
+	DefaultHardRecycleLight    = 160_000
+	DefaultHardRecycleBalanced = 200_000
+	DefaultHardRecycleFlagship = 240_000
 )
+
+type modelTierKind int
+
+const (
+	tierBalanced modelTierKind = iota
+	tierLight
+	tierFlagship
+)
+
+func classifyModelTier(model string) modelTierKind {
+	m := strings.ToLower(strings.TrimSpace(model))
+	switch {
+	case strings.Contains(m, "hydrogen"), strings.Contains(m, "flash"), strings.Contains(m, "haiku"), strings.Contains(m, "-mini"):
+		return tierLight
+	case strings.Contains(m, "neon"), strings.Contains(m, "orchestrator"), strings.Contains(m, "opus"):
+		return tierFlagship
+	default:
+		return tierBalanced
+	}
+}
+
+// ModelAutoCompactDefault returns the recommended engine auto-compaction threshold for a model slug.
+func ModelAutoCompactDefault(model string) int {
+	switch classifyModelTier(model) {
+	case tierLight:
+		return DefaultAutoCompactLight
+	case tierFlagship:
+		return DefaultAutoCompactFlagship
+	default:
+		return DefaultAutoCompactBalanced
+	}
+}
+
+// ModelHardRecycleDefault returns the recommended turn-end session recycle ceiling for a model slug.
+func ModelHardRecycleDefault(model string) int {
+	switch classifyModelTier(model) {
+	case tierLight:
+		return DefaultHardRecycleLight
+	case tierFlagship:
+		return DefaultHardRecycleFlagship
+	default:
+		return DefaultHardRecycleBalanced
+	}
+}
 
 var sessionSeq atomic.Uint64
 
@@ -148,6 +205,7 @@ type Session struct {
 
 	rp             *agyProcess
 	acpSessionID   string
+	resolvedModel  string
 	sysPromptHash  string
 	canResume      bool
 	canLoad        bool
@@ -161,11 +219,18 @@ type Session struct {
 	closedCh  chan struct{}
 }
 
+func (s *Session) activeModel() string {
+	if s.resolvedModel != "" {
+		return s.resolvedModel
+	}
+	return s.cfg.Model
+}
+
 func (s *Session) sessionInfo() ryn.SessionInfo {
 	return ryn.SessionInfo{
 		SessionID:    s.id,
 		Provider:     ryn.ProviderAgy,
-		Model:        s.cfg.Model,
+		Model:        s.activeModel(),
 		WorkDir:      s.cfg.WorkDir,
 		Capabilities: s.caps,
 	}
@@ -223,9 +288,12 @@ func (s *Session) ensureStartedLocked(ctx context.Context) error {
 	args = append(args, s.iso.ExtraArgs...)
 	args = append(args, "--dangerously-skip-permissions")
 
-	env := make(map[string]string, len(s.iso.Env)+len(s.cfg.Env))
+	env := make(map[string]string, len(s.iso.Env)+len(s.cfg.Env)+1)
 	maps.Copy(env, s.iso.Env)
 	maps.Copy(env, s.cfg.Env)
+	if _, setInCfg := env[AutoCompactEnv]; !setInCfg && strings.TrimSpace(os.Getenv(AutoCompactEnv)) == "" {
+		env[AutoCompactEnv] = strconv.Itoa(ModelAutoCompactDefault(s.cfg.Model))
+	}
 
 	p, err := proc.Start(context.Background(), proc.Spec{
 		CommandPrefix: s.cfg.Command,
@@ -321,11 +389,14 @@ func (s *Session) openAgySessionLocked(ctx context.Context, systemPrompt string)
 					params["_meta"] = meta
 				}
 				rCtx, cancel := context.WithTimeout(ctx, rpcTimeout)
-				_, err := s.rp.call(rCtx, method, params)
+				res, err := s.rp.call(rCtx, method, params)
 				cancel()
 				if err == nil {
 					s.acpSessionID = dec.ProviderSessionID
 					s.sysPromptHash = session.HashSystemPrompt(systemPrompt)
+					if m := parseAgySessionModel(res); m != "" {
+						s.resolvedModel = m
+					}
 					if err := s.applyConfigOptionsLocked(ctx); err != nil {
 						s.stopLocked(0)
 						return err
@@ -366,6 +437,9 @@ func (s *Session) openAgySessionLocked(ctx context.Context, systemPrompt string)
 	}
 	s.acpSessionID = out.SessionID
 	s.sysPromptHash = session.HashSystemPrompt(systemPrompt)
+	if m := parseAgySessionModel(res); m != "" {
+		s.resolvedModel = m
+	}
 
 	if err := s.applyConfigOptionsLocked(ctx); err != nil {
 		s.stopLocked(0)
@@ -388,6 +462,7 @@ func (s *Session) applyConfigOptionsLocked(ctx context.Context) error {
 			return ryn.WrapError(ryn.ErrModelMismatch, ryn.ProviderAgy, "set_config_option",
 				fmt.Sprintf("agy rejected model %q", model), err)
 		}
+		s.resolvedModel = model
 	}
 	if effort := strings.TrimSpace(s.cfg.Effort); effort != "" {
 		cCtx, cancel := context.WithTimeout(ctx, configTimeout)
@@ -460,7 +535,7 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 			SessionID: s.id,
 			TurnID:    turnID,
 			Provider:  ryn.ProviderAgy,
-			Model:     s.cfg.Model,
+			Model:     s.activeModel(),
 		})
 	}
 
@@ -483,7 +558,7 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 		ev.TurnID = turnID
 		ev.Provider = ryn.ProviderAgy
 		if ev.Model == "" {
-			ev.Model = s.cfg.Model
+			ev.Model = s.activeModel()
 		}
 		s.metrics.ObserveEvent(ev)
 		if s.cfg.Recorder != nil {
@@ -660,15 +735,17 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 				runErr = ryn.NewError(ryn.ErrBudgetExceeded, ryn.ProviderAgy, "run_turn", budgetMsg)
 			} else if r.err != nil {
 				stopReason = ryn.StopReasonError
-				runErr = ryn.WrapError(ryn.ErrProtocolError, ryn.ProviderAgy, "session/prompt", "agy prompt failed", r.err)
-				emit(ryn.Event{Type: ryn.EventError, ErrorCode: ryn.ErrProtocolError, Message: ryn.RedactText(r.err.Error())})
+				errCode := adapter.ClassifyUpstreamError(r.err.Error())
+				runErr = ryn.WrapError(errCode, ryn.ProviderAgy, "session/prompt", "agy prompt failed", r.err)
+				emit(ryn.Event{Type: ryn.EventError, ErrorCode: errCode, Message: ryn.RedactText(r.err.Error())})
 			} else {
 				var out struct {
 					StopReason string `json:"stopReason"`
 					Usage      *struct {
-						InputTokens  int64 `json:"inputTokens"`
-						CachedTokens int64 `json:"cachedReadTokens"`
-						OutputTokens int64 `json:"outputTokens"`
+						InputTokens   int64 `json:"inputTokens"`
+						CachedTokens  int64 `json:"cachedReadTokens"`
+						OutputTokens  int64 `json:"outputTokens"`
+						ThoughtTokens int64 `json:"thoughtTokens"`
 					} `json:"usage"`
 				}
 				_ = json.Unmarshal(r.result, &out)
@@ -676,6 +753,7 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 					turnUsage.InputTokens = out.Usage.InputTokens
 					turnUsage.CachedInputTokens = out.Usage.CachedTokens
 					turnUsage.OutputTokens = out.Usage.OutputTokens
+					turnUsage.ReasoningTokens = out.Usage.ThoughtTokens
 					uCopy := turnUsage
 					emit(ryn.Event{Type: ryn.EventUsage, Usage: &uCopy})
 				}
@@ -724,7 +802,7 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 		SessionID:  s.id,
 		TurnID:     turnID,
 		Provider:   ryn.ProviderAgy,
-		Model:      s.cfg.Model,
+		Model:      s.activeModel(),
 		Text:       textBuf.String(),
 		Reasoning:  reasoningBuf.String(),
 		StopReason: stopReason,
@@ -847,11 +925,36 @@ func (s *Session) closeWithGrace(ctx context.Context, grace time.Duration) error
 
 func (s *Session) stopLocked(grace time.Duration) {
 	s.acpSessionID = ""
+	s.resolvedModel = ""
 	s.sysPromptHash = ""
 	if s.rp != nil {
 		_ = s.rp.stop(grace)
 		s.rp = nil
 	}
+}
+
+func parseAgySessionModel(raw json.RawMessage) string {
+	var out struct {
+		Models *struct {
+			CurrentModelID string `json:"currentModelId"`
+		} `json:"models"`
+		ConfigOptions []struct {
+			ID           string `json:"id"`
+			CurrentValue string `json:"currentValue"`
+		} `json:"configOptions"`
+	}
+	if json.Unmarshal(raw, &out) != nil {
+		return ""
+	}
+	if out.Models != nil && strings.TrimSpace(out.Models.CurrentModelID) != "" {
+		return strings.TrimSpace(out.Models.CurrentModelID)
+	}
+	for _, opt := range out.ConfigOptions {
+		if opt.ID == "model" && strings.TrimSpace(opt.CurrentValue) != "" {
+			return strings.TrimSpace(opt.CurrentValue)
+		}
+	}
+	return ""
 }
 
 func (s *Session) wrapProcessError(msg string, err error, rp *agyProcess) error {

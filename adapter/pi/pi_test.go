@@ -467,8 +467,8 @@ func TestPiContextUsageCumulativeDeltaAndAgentEndMessages(t *testing.T) {
 	}
 	defer sessE.Close()
 	resE, errE := sessE.RunTurn(context.Background(), ryn.Turn{Prompt: "trigger error"})
-	if !ryn.IsCode(errE, ryn.ErrProtocolError) || resE.StopReason != ryn.StopReasonError || !strings.Contains(errE.Error(), "rate limit hit") {
-		t.Fatalf("expected assistant message error, got res=%+v err=%v", resE, errE)
+	if !ryn.IsCode(errE, ryn.ErrAuthOrUpstream) || resE.StopReason != ryn.StopReasonError || !strings.Contains(errE.Error(), "rate limit hit") {
+		t.Fatalf("expected assistant message error classified as ErrAuthOrUpstream, got res=%+v err=%v", resE, errE)
 	}
 
 	// 3. agent_end assistant message with stopReason="aborted".

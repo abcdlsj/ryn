@@ -108,6 +108,7 @@ type Session struct {
 
 	rpc            *rpcProcess
 	threadID       string
+	resolvedModel  string
 	sysPromptHash  string
 	turnCounter    uint64
 	eventSeq       atomic.Uint64
@@ -119,11 +120,18 @@ type Session struct {
 	closedCh  chan struct{}
 }
 
+func (s *Session) activeModel() string {
+	if s.resolvedModel != "" {
+		return s.resolvedModel
+	}
+	return s.cfg.Model
+}
+
 func (s *Session) sessionInfo() ryn.SessionInfo {
 	return ryn.SessionInfo{
 		SessionID:    s.id,
 		Provider:     ryn.ProviderCodex,
-		Model:        s.cfg.Model,
+		Model:        s.activeModel(),
 		WorkDir:      s.cfg.WorkDir,
 		Capabilities: s.caps,
 	}
@@ -253,6 +261,9 @@ func (s *Session) openThreadLocked(ctx context.Context, systemPrompt string) err
 					return err
 				}
 				s.threadID = tid
+				if reportedModel != "" {
+					s.resolvedModel = reportedModel
+				}
 				s.sysPromptHash = session.HashSystemPrompt(systemPrompt)
 				return nil
 			}
@@ -284,6 +295,9 @@ func (s *Session) openThreadLocked(ctx context.Context, systemPrompt string) err
 	}
 
 	s.threadID = tid
+	if reportedModel != "" {
+		s.resolvedModel = reportedModel
+	}
 	s.sysPromptHash = session.HashSystemPrompt(systemPrompt)
 	_ = session.Save(s.cfg.SessionStore, s.cfg.SessionKey, tid, fp)
 	return nil
@@ -420,7 +434,7 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 			SessionID: s.id,
 			TurnID:    turnID,
 			Provider:  ryn.ProviderCodex,
-			Model:     s.cfg.Model,
+			Model:     s.activeModel(),
 		})
 	}
 
@@ -448,7 +462,7 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 		ev.TurnID = turnID
 		ev.Provider = ryn.ProviderCodex
 		if ev.Model == "" {
-			ev.Model = s.cfg.Model
+			ev.Model = s.activeModel()
 		}
 
 		s.metrics.ObserveEvent(ev)
@@ -731,7 +745,7 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 		SessionID:  s.id,
 		TurnID:     turnID,
 		Provider:   ryn.ProviderCodex,
-		Model:      s.cfg.Model,
+		Model:      s.activeModel(),
 		Text:       textBuf.String(),
 		Reasoning:  reasoningBuf.String(),
 		StopReason: stopReason,
@@ -894,6 +908,7 @@ func (s *Session) closeWithGrace(ctx context.Context, grace time.Duration) error
 
 func (s *Session) stopLocked(grace time.Duration) {
 	s.threadID = ""
+	s.resolvedModel = ""
 	s.sysPromptHash = ""
 	if s.rpc != nil {
 		_ = s.rpc.stop(grace)
@@ -918,6 +933,7 @@ func (s *Session) wrapStartError(msg string, err error, rp *rpcProcess) error {
 
 func parseThreadResponse(raw json.RawMessage) (string, string) {
 	var out struct {
+		Model  string `json:"model"`
 		Thread struct {
 			ID    string `json:"id"`
 			Model string `json:"model"`
@@ -926,7 +942,11 @@ func parseThreadResponse(raw json.RawMessage) (string, string) {
 	if json.Unmarshal(raw, &out) != nil {
 		return "", ""
 	}
-	return out.Thread.ID, out.Thread.Model
+	model := strings.TrimSpace(out.Model)
+	if model == "" {
+		model = strings.TrimSpace(out.Thread.Model)
+	}
+	return out.Thread.ID, model
 }
 
 func parseTurnID(raw json.RawMessage) string {
@@ -974,16 +994,7 @@ func classifyRPCError(err error, op string) error {
 }
 
 func classifyErrorMessage(msg string) ryn.ErrorCode {
-	lower := strings.ToLower(msg)
-	switch {
-	case strings.Contains(lower, "401"), strings.Contains(lower, "403"),
-		strings.Contains(lower, "unauthorized"), strings.Contains(lower, "invalid api key"),
-		strings.Contains(lower, "authentication"), strings.Contains(lower, "econnrefused"),
-		strings.Contains(lower, "connection refused"), strings.Contains(lower, "rate limit"):
-		return ryn.ErrAuthOrUpstream
-	default:
-		return ryn.ErrProtocolError
-	}
+	return adapter.ClassifyUpstreamError(msg)
 }
 
 type rpcResult struct {

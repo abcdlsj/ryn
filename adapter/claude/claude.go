@@ -109,6 +109,7 @@ type Session struct {
 
 	sp                *streamProcess
 	providerSessionID string
+	resolvedModel     string
 	resumed           bool
 	sysPromptHash     string
 	sysPromptFile     string
@@ -122,11 +123,18 @@ type Session struct {
 	closedCh  chan struct{}
 }
 
+func (s *Session) activeModel() string {
+	if s.resolvedModel != "" {
+		return s.resolvedModel
+	}
+	return s.cfg.Model
+}
+
 func (s *Session) sessionInfo() ryn.SessionInfo {
 	return ryn.SessionInfo{
 		SessionID:    s.id,
 		Provider:     ryn.ProviderClaude,
-		Model:        s.cfg.Model,
+		Model:        s.activeModel(),
 		WorkDir:      s.cfg.WorkDir,
 		Capabilities: s.caps,
 	}
@@ -373,7 +381,7 @@ func (s *Session) runTurnLocked(ctx context.Context, turn ryn.Turn) (*ryn.TurnRe
 			SessionID: s.id,
 			TurnID:    turnID,
 			Provider:  ryn.ProviderClaude,
-			Model:     s.cfg.Model,
+			Model:     s.activeModel(),
 		})
 	}
 
@@ -399,7 +407,7 @@ func (s *Session) runTurnLocked(ctx context.Context, turn ryn.Turn) (*ryn.TurnRe
 		ev.TurnID = turnID
 		ev.Provider = ryn.ProviderClaude
 		if ev.Model == "" {
-			ev.Model = s.cfg.Model
+			ev.Model = s.activeModel()
 		}
 
 		s.metrics.ObserveEvent(ev)
@@ -421,9 +429,18 @@ func (s *Session) runTurnLocked(ctx context.Context, turn ryn.Turn) (*ryn.TurnRe
 
 	handleMsg := func(m streamMsg) {
 		switch m.Type {
+		case "system":
+			if m.Subtype == "init" && strings.TrimSpace(m.Model) != "" {
+				s.resolvedModel = strings.TrimSpace(m.Model)
+			}
+			if m.Subtype == "api_retry" {
+				s.metrics.RecordRetry()
+			}
+
 		case "assistant":
 			sawModel = true
 			var msg struct {
+				Model   string `json:"model"`
 				Content []struct {
 					Type     string          `json:"type"`
 					Text     string          `json:"text"`
@@ -435,6 +452,9 @@ func (s *Session) runTurnLocked(ctx context.Context, turn ryn.Turn) (*ryn.TurnRe
 			}
 			if json.Unmarshal(m.Message, &msg) != nil {
 				return
+			}
+			if strings.TrimSpace(msg.Model) != "" {
+				s.resolvedModel = strings.TrimSpace(msg.Model)
 			}
 			for _, block := range msg.Content {
 				switch block.Type {
@@ -637,7 +657,7 @@ func (s *Session) runTurnLocked(ctx context.Context, turn ryn.Turn) (*ryn.TurnRe
 				runErr = ryn.NewError(ryn.ErrAborted, ryn.ProviderClaude, "run_turn", msg)
 			} else {
 				stopReason = ryn.StopReasonError
-				code := classifyClaudeError(msg)
+				code := adapter.ClassifyUpstreamError(msg)
 				runErr = ryn.NewError(code, ryn.ProviderClaude, "run_turn", msg)
 				emit(ryn.Event{Type: ryn.EventError, ErrorCode: code, Message: ryn.RedactText(msg)})
 			}
@@ -665,7 +685,7 @@ func (s *Session) runTurnLocked(ctx context.Context, turn ryn.Turn) (*ryn.TurnRe
 		SessionID:  s.id,
 		TurnID:     turnID,
 		Provider:   ryn.ProviderClaude,
-		Model:      s.cfg.Model,
+		Model:      s.activeModel(),
 		Text:       textBuf.String(),
 		Reasoning:  reasoningBuf.String(),
 		StopReason: stopReason,
@@ -868,6 +888,7 @@ func (s *Session) closeWithGrace(ctx context.Context, grace time.Duration) error
 }
 
 func (s *Session) stopProcessLocked(grace time.Duration) {
+	s.resolvedModel = ""
 	if s.sp != nil {
 		_ = s.sp.stop(grace)
 		s.sp = nil
@@ -899,20 +920,6 @@ func userMessage(text string) map[string]any {
 	}
 }
 
-func classifyClaudeError(msg string) ryn.ErrorCode {
-	lower := strings.ToLower(msg)
-	switch {
-	case strings.Contains(lower, "401"), strings.Contains(lower, "403"),
-		strings.Contains(lower, "unauthorized"), strings.Contains(lower, "invalid api key"),
-		strings.Contains(lower, "authentication"), strings.Contains(lower, "not logged in"),
-		strings.Contains(lower, "econnrefused"), strings.Contains(lower, "connection refused"),
-		strings.Contains(lower, "rate limit"):
-		return ryn.ErrAuthOrUpstream
-	default:
-		return ryn.ErrProtocolError
-	}
-}
-
 type streamUsage struct {
 	InputTokens              int64 `json:"input_tokens"`
 	OutputTokens             int64 `json:"output_tokens"`
@@ -924,6 +931,7 @@ type streamMsg struct {
 	Type            string          `json:"type"`
 	Subtype         string          `json:"subtype"`
 	SessionID       string          `json:"session_id"`
+	Model           string          `json:"model"`
 	ParentToolUseID *string         `json:"parent_tool_use_id"`
 	Message         json.RawMessage `json:"message"`
 	IsError         bool            `json:"is_error"`

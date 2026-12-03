@@ -109,6 +109,7 @@ type Session struct {
 
 	rp             *piProcess
 	sessionFile    string
+	resolvedModel  string
 	sysPromptHash  string
 	sysPromptFile  string
 	prevInput      int64
@@ -124,11 +125,18 @@ type Session struct {
 	closedCh  chan struct{}
 }
 
+func (s *Session) activeModel() string {
+	if s.resolvedModel != "" {
+		return s.resolvedModel
+	}
+	return s.cfg.Model
+}
+
 func (s *Session) sessionInfo() ryn.SessionInfo {
 	return ryn.SessionInfo{
 		SessionID:    s.id,
 		Provider:     ryn.ProviderPi,
-		Model:        s.cfg.Model,
+		Model:        s.activeModel(),
 		WorkDir:      s.cfg.WorkDir,
 		Capabilities: s.caps,
 	}
@@ -320,6 +328,9 @@ func (s *Session) ensureStartedLocked(ctx context.Context, systemPrompt string) 
 		s.stopProcessLocked(0)
 		return err
 	}
+	if st.Model != nil && strings.TrimSpace(st.Model.ID) != "" {
+		s.resolvedModel = strings.TrimSpace(st.Model.ID)
+	}
 
 	if st.SessionFile != "" {
 		s.sessionFile = st.SessionFile
@@ -424,7 +435,7 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 			SessionID: s.id,
 			TurnID:    turnID,
 			Provider:  ryn.ProviderPi,
-			Model:     s.cfg.Model,
+			Model:     s.activeModel(),
 		})
 	}
 
@@ -449,7 +460,7 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 		ev.TurnID = turnID
 		ev.Provider = ryn.ProviderPi
 		if ev.Model == "" {
-			ev.Model = s.cfg.Model
+			ev.Model = s.activeModel()
 		}
 		s.metrics.ObserveEvent(ev)
 		if s.cfg.Recorder != nil {
@@ -467,6 +478,16 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 
 	handleEvent := func(pe piEvent) {
 		switch pe.Type {
+		case "message_start", "message_end":
+			var m struct {
+				Message *struct {
+					Model string `json:"model"`
+				} `json:"message"`
+			}
+			if json.Unmarshal(pe.Raw, &m) == nil && m.Message != nil && strings.TrimSpace(m.Message.Model) != "" {
+				s.resolvedModel = strings.TrimSpace(m.Message.Model)
+			}
+
 		case "message_update":
 			var m struct {
 				AssistantMessageEvent *struct {
@@ -654,8 +675,9 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 			runErr = ryn.NewError(ryn.ErrAborted, ryn.ProviderPi, "run_turn", "pi turn aborted")
 		case agentErrMsg != "":
 			stopReason = ryn.StopReasonError
-			runErr = ryn.NewError(ryn.ErrProtocolError, ryn.ProviderPi, "run_turn", agentErrMsg)
-			emit(ryn.Event{Type: ryn.EventError, ErrorCode: ryn.ErrProtocolError, Message: ryn.RedactText(agentErrMsg)})
+			errCode := adapter.ClassifyUpstreamError(agentErrMsg)
+			runErr = ryn.NewError(errCode, ryn.ProviderPi, "run_turn", agentErrMsg)
+			emit(ryn.Event{Type: ryn.EventError, ErrorCode: errCode, Message: ryn.RedactText(agentErrMsg)})
 		default:
 			stopReason = ryn.StopReasonEndTurn
 		}
@@ -680,7 +702,7 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 		SessionID:  s.id,
 		TurnID:     turnID,
 		Provider:   ryn.ProviderPi,
-		Model:      s.cfg.Model,
+		Model:      s.activeModel(),
 		Text:       textBuf.String(),
 		Reasoning:  reasoningBuf.String(),
 		StopReason: stopReason,
@@ -888,6 +910,7 @@ func (s *Session) closeWithGrace(ctx context.Context, grace time.Duration) error
 }
 
 func (s *Session) stopProcessLocked(grace time.Duration) {
+	s.resolvedModel = ""
 	s.prevInput = 0
 	s.prevCached = 0
 	s.prevOutput = 0

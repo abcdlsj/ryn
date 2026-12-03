@@ -264,6 +264,50 @@ func TestPrepareAgyIsolation(t *testing.T) {
 	}
 }
 
+func TestPreparePiPackagesAndContextWindow(t *testing.T) {
+	hostDir := t.TempDir()
+	baseDir := t.TempDir()
+
+	hostNpm := filepath.Join(hostDir, "npm")
+	if err := os.MkdirAll(hostNpm, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(hostDir, "auth.json"), `{}`)
+	writeTestFile(t, filepath.Join(hostDir, "models.json"), `{"providers":{"commandcode":{"models":[{"id":"deepseek-v4","contextWindow":64000}]}}}`)
+	writeTestFile(t, filepath.Join(hostDir, "settings.json"), `{
+		"defaultProvider": "commandcode",
+		"defaultModel": "deepseek-v4",
+		"packages": ["npm:@commandcode/pi-provider", "local:/should-not-forward"],
+		"skills": ["host-skill"]
+	}`)
+
+	prep, err := isolation.Prepare(ryn.ProviderPi, ryn.Isolated(baseDir), isolation.Options{
+		HostDir:       hostDir,
+		ContextWindow: 128000,
+	})
+	if err != nil {
+		t.Fatalf("Prepare pi failed: %v", err)
+	}
+
+	// Host npm dir must be symlinked and only npm: packages forwarded.
+	assertSymlinkTarget(t, filepath.Join(prep.StateDir, "npm"), hostNpm)
+	settingsRaw, err := os.ReadFile(filepath.Join(prep.StateDir, "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(settingsRaw), "npm:@commandcode/pi-provider") || strings.Contains(string(settingsRaw), "local:/should-not-forward") {
+		t.Fatalf("unexpected pi settings.json:\n%s", settingsRaw)
+	}
+	// models.json should be materialized with contextWindow=128000 override.
+	modelsRaw, err := os.ReadFile(filepath.Join(prep.StateDir, "models.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(modelsRaw), "128000") {
+		t.Fatalf("expected contextWindow 128000 in models.json:\n%s", modelsRaw)
+	}
+}
+
 func writeTestFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {

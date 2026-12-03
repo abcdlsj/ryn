@@ -132,3 +132,44 @@ func TestCLIServeStdioFakeEndToEnd(t *testing.T) {
 		t.Fatalf("expected exit code 2 without --stdio, got %d", code)
 	}
 }
+
+func TestCLIHumanRunUsageAndErrorPaths(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+
+	// Human-readable run --fake prints text to stdout and summary with model to stderr.
+	code := runCLI(context.Background(), []string{
+		"run", "--provider", "codex", "--workdir", t.TempDir(), "--fake", "hello human",
+	}, nil, &stdout, &stderr)
+	if code != 0 || !strings.Contains(stdout.String(), "fake[codex]: ok") || !strings.Contains(stderr.String(), "model=fake-model") {
+		t.Fatalf("unexpected human run output: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	// Single-provider probe.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI(context.Background(), []string{"probe", "--fake", "--provider", "pi", "--json"}, nil, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), `"pi"`) {
+		t.Fatalf("unexpected single probe: code=%d out=%q", code, stdout.String())
+	}
+
+	// Usage / error exit codes.
+	for _, args := range [][]string{
+		{},
+		{"unknown-cmd"},
+		{"run"},
+		{"run", "--provider", "pi"},
+		{"inspect"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := runCLI(context.Background(), args, nil, &stdout, &stderr); code != 2 {
+			t.Fatalf("args %v: expected exit 2, got %d", args, code)
+		}
+	}
+
+	// Inspect nonexistent file returns 1.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCLI(context.Background(), []string{"inspect", filepath.Join(t.TempDir(), "missing.jsonl")}, nil, &stdout, &stderr); code != 1 {
+		t.Fatalf("expected exit 1 for missing recording, got %d", code)
+	}
+}

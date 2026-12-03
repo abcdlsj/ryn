@@ -278,8 +278,8 @@ func runTurnCmd(ctx context.Context, args []string, stdout, stderr io.Writer) in
 			_, _ = io.WriteString(stdout, "\n")
 		}
 		if res != nil {
-			_, _ = fmt.Fprintf(stderr, "[ryn] provider=%s turn=%s stop=%s duration=%dms ttft=%dms tools=%d tokens=in:%d/out:%d\n",
-				res.Provider, res.TurnID, res.StopReason,
+			_, _ = fmt.Fprintf(stderr, "[ryn] provider=%s model=%s turn=%s stop=%s duration=%dms ttft=%dms tools=%d tokens=in:%d/out:%d\n",
+				res.Provider, nonEmpty(res.Model, "-"), res.TurnID, res.StopReason,
 				res.Metrics.DurationMs, res.Metrics.TTFTMs, res.Metrics.ToolCalls,
 				res.Usage.InputTokens, res.Usage.OutputTokens)
 		}

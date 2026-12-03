@@ -14,6 +14,7 @@ import (
 	"github.com/abcdlsj/ryn"
 	_ "github.com/abcdlsj/ryn/adapter/acp"
 	"github.com/abcdlsj/ryn/recorder"
+	"github.com/abcdlsj/ryn/session"
 	ryntest "github.com/abcdlsj/ryn/testing"
 )
 
@@ -79,6 +80,9 @@ func TestHelperACPServer(t *testing.T) {
 		case "session/new":
 			writeJSON(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"sessionId": sessID}})
 
+		case "session/load":
+			writeJSON(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"sessionId": sessID}})
+
 		case "session/prompt":
 			var p struct {
 				Prompt []struct {
@@ -94,6 +98,29 @@ func TestHelperACPServer(t *testing.T) {
 			if mode == "wait_cancel" {
 				idCopy := *req.ID
 				pendingID = &idCopy
+				if mode == "crash" {
+					fmt.Fprintln(os.Stderr, "simulated acp crash")
+					os.Exit(1)
+				}
+
+				if mode == "tools_budget" {
+					idCopy := *req.ID
+					pendingID = &idCopy
+					writeJSON(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+						"sessionId": sessID,
+						"update":    map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "bash"},
+					}})
+					writeJSON(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+						"sessionId": sessID,
+						"update":    map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "failed"},
+					}})
+					writeJSON(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+						"sessionId": sessID,
+						"update":    map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t2", "title": "bash"},
+					}})
+					continue
+				}
+
 				writeJSON(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
 					"sessionId": sessID,
 					"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "waiting"}},
@@ -126,11 +153,57 @@ func TestHelperACPServer(t *testing.T) {
 					} `json:"result"`
 				}
 				_ = json.Unmarshal(permLine, &permResp)
+				if mode == "crash" {
+					fmt.Fprintln(os.Stderr, "simulated acp crash")
+					os.Exit(1)
+				}
+
+				if mode == "tools_budget" {
+					idCopy := *req.ID
+					pendingID = &idCopy
+					writeJSON(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+						"sessionId": sessID,
+						"update":    map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "bash"},
+					}})
+					writeJSON(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+						"sessionId": sessID,
+						"update":    map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "failed"},
+					}})
+					writeJSON(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+						"sessionId": sessID,
+						"update":    map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t2", "title": "bash"},
+					}})
+					continue
+				}
+
 				writeJSON(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
 					"sessionId": sessID,
 					"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "perm:" + permResp.Result.Outcome.OptionID}},
 				}})
 				writeJSON(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
+				continue
+			}
+
+			if mode == "crash" {
+				fmt.Fprintln(os.Stderr, "simulated acp crash")
+				os.Exit(1)
+			}
+
+			if mode == "tools_budget" {
+				idCopy := *req.ID
+				pendingID = &idCopy
+				writeJSON(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+					"sessionId": sessID,
+					"update":    map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "bash"},
+				}})
+				writeJSON(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+					"sessionId": sessID,
+					"update":    map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "failed"},
+				}})
+				writeJSON(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+					"sessionId": sessID,
+					"update":    map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t2", "title": "bash"},
+				}})
 				continue
 			}
 
@@ -287,5 +360,94 @@ func TestACPAbortAndProbe(t *testing.T) {
 	resP, err := sessP.RunTurn(context.Background(), ryn.Turn{Prompt: "need perm"})
 	if err != nil || resP.Text != "perm:custom-once-id" {
 		t.Fatalf("expected dynamic allow_once optionId 'custom-once-id', got res=%+v err=%v", resP, err)
+	}
+}
+
+func TestACPDeliverResetResumeBudgetAndCrash(t *testing.T) {
+	// Missing Command must fail with ErrInvalidConfig.
+	if _, err := ryn.Open(context.Background(), ryn.Config{
+		Provider: ryn.ProviderACP,
+		WorkDir:  t.TempDir(),
+	}); !ryn.IsCode(err, ryn.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig without Command, got %v", err)
+	}
+
+	// Deliver queues text for next turn; Reset clears state; session/load resumes.
+	store := session.NewMemoryStore()
+	workDir := t.TempDir()
+	cmd, env := acpHelperCmd(t, "normal")
+	sess, err := ryn.Open(context.Background(), ryn.Config{
+		Provider:     ryn.ProviderACP,
+		Command:      cmd,
+		WorkDir:      workDir,
+		Env:          env,
+		SessionStore: store,
+		SessionKey:   "acp-key-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl, err := sess.Deliver(context.Background(), "queued-msg")
+	if err != nil || ctrl.Status != ryn.ControlQueued {
+		t.Fatalf("expected queued Deliver, got ctrl=%+v err=%v", ctrl, err)
+	}
+	r1, err := sess.RunTurn(context.Background(), ryn.Turn{Prompt: "hello"})
+	if err != nil || !strings.Contains(r1.Text, "queued-msg") {
+		t.Fatalf("expected queued text in turn, got r1=%+v err=%v", r1, err)
+	}
+	_ = sess.Close()
+
+	// Re-open with same SessionKey -> uses session/load.
+	sess2, err := ryn.Open(context.Background(), ryn.Config{
+		Provider:     ryn.ProviderACP,
+		Command:      cmd,
+		WorkDir:      workDir,
+		Env:          env,
+		SessionStore: store,
+		SessionKey:   "acp-key-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sess2.RunTurn(context.Background(), ryn.Turn{Prompt: "resumed"}); err != nil {
+		t.Fatalf("resumed turn failed: %v", err)
+	}
+	if err := sess2.Reset(context.Background()); err != nil {
+		t.Fatalf("Reset failed: %v", err)
+	}
+	_ = sess2.Close()
+
+	// Budget exceeded with failed tool call.
+	cmdB, envB := acpHelperCmd(t, "tools_budget")
+	sessB, err := ryn.Open(context.Background(), ryn.Config{
+		Provider:   ryn.ProviderACP,
+		Command:    cmdB,
+		WorkDir:    t.TempDir(),
+		Env:        envB,
+		Guardrails: ryn.GuardrailsConfig{MaxToolCallsPerTurn: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sessB.Close()
+	resB, errB := sessB.RunTurn(context.Background(), ryn.Turn{Prompt: "tools"})
+	if !ryn.IsCode(errB, ryn.ErrBudgetExceeded) || resB.StopReason != ryn.StopReasonBudgetExceeded {
+		t.Fatalf("expected ErrBudgetExceeded, got res=%+v err=%v", resB, errB)
+	}
+
+	// Mid-turn process crash.
+	cmdC, envC := acpHelperCmd(t, "crash")
+	sessC, err := ryn.Open(context.Background(), ryn.Config{
+		Provider: ryn.ProviderACP,
+		Command:  cmdC,
+		WorkDir:  t.TempDir(),
+		Env:      envC,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sessC.Close()
+	if _, err := sessC.RunTurn(context.Background(), ryn.Turn{Prompt: "boom"}); !ryn.IsCode(err, ryn.ErrProcessExited) {
+		t.Fatalf("expected ErrProcessExited on crash, got %v", err)
 	}
 }

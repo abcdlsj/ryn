@@ -42,7 +42,11 @@ type Options struct {
 	AgyAgentName string
 	// AgyTools overrides the tool allowlist written into the isolated agy agent spec.
 	AgyTools []string
-	// ContextWindow optionally writes model_context_window and auto-compact limits for codex.
+	// PiPackages optionally overrides the npm: plugin packages loaded by isolated pi sessions.
+	// When empty, npm: packages from host settings.json are inherited so host default provider
+	// plugins continue to resolve.
+	PiPackages []string
+	// ContextWindow optionally writes context window overrides for codex (config.toml) and pi (models.json).
 	ContextWindow int
 }
 
@@ -115,15 +119,30 @@ var piAllowedSettingsKeys = []string{
 func preparePi(stateDir string, opt Options) (*PreparedIsolation, error) {
 	hostDir := resolveHostDir(opt.HostDir, "PI_CODING_AGENT_DIR", ".pi", "agent")
 	if hostDir != "" && !sameDir(hostDir, stateDir) {
-		for _, name := range []string{"auth.json", "models.json"} {
-			if err := syncFileSymlink(filepath.Join(hostDir, name), filepath.Join(stateDir, name)); err != nil {
-				return nil, ryn.WrapError(ryn.ErrInvalidConfig, ryn.ProviderPi, "isolation", "sync pi host file "+name, err)
+		if err := syncFileSymlink(filepath.Join(hostDir, "auth.json"), filepath.Join(stateDir, "auth.json")); err != nil {
+			return nil, ryn.WrapError(ryn.ErrInvalidConfig, ryn.ProviderPi, "isolation", "sync pi host file auth.json", err)
+		}
+		if err := syncPiModels(hostDir, stateDir, opt.ContextWindow); err != nil {
+			return nil, ryn.WrapError(ryn.ErrInvalidConfig, ryn.ProviderPi, "isolation", "sync pi host file models.json", err)
+		}
+		packages, err := resolvePiPackages(filepath.Join(hostDir, "settings.json"), opt.PiPackages)
+		if err != nil {
+			return nil, ryn.WrapError(ryn.ErrInvalidConfig, ryn.ProviderPi, "isolation", "resolve pi packages", err)
+		}
+		npmDst := filepath.Join(stateDir, "npm")
+		if len(packages) > 0 {
+			if err := syncDirSymlink(filepath.Join(hostDir, "npm"), npmDst); err != nil {
+				return nil, ryn.WrapError(ryn.ErrInvalidConfig, ryn.ProviderPi, "isolation", "sync pi npm dir", err)
+			}
+		} else if fi, lerr := os.Lstat(npmDst); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			if err := removeIfExists(npmDst); err != nil {
+				return nil, ryn.WrapError(ryn.ErrInvalidConfig, ryn.ProviderPi, "isolation", "clean pi npm symlink", err)
 			}
 		}
-		if err := filterJSONFile(
+		if err := syncPiSettings(
 			filepath.Join(hostDir, "settings.json"),
 			filepath.Join(stateDir, "settings.json"),
-			piAllowedSettingsKeys,
+			packages,
 		); err != nil {
 			return nil, ryn.WrapError(ryn.ErrInvalidConfig, ryn.ProviderPi, "isolation", "filter pi settings.json", err)
 		}
@@ -144,6 +163,136 @@ func preparePi(stateDir string, opt Options) (*PreparedIsolation, error) {
 			"--no-mcp",
 		},
 	}, nil
+}
+
+func resolvePiPackages(hostSettings string, explicit []string) ([]string, error) {
+	if len(explicit) > 0 {
+		var out []string
+		for _, p := range explicit {
+			if strings.HasPrefix(p, "npm:") && len(p) > len("npm:") {
+				out = append(out, p)
+			}
+		}
+		return out, nil
+	}
+	raw, err := os.ReadFile(hostSettings)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var src struct {
+		Packages []any `json:"packages"`
+	}
+	if json.Unmarshal(raw, &src) != nil {
+		return nil, nil
+	}
+	var out []string
+	for _, p := range src.Packages {
+		if s, ok := p.(string); ok && strings.HasPrefix(s, "npm:") && len(s) > len("npm:") {
+			out = append(out, s)
+		}
+	}
+	return out, nil
+}
+
+func syncPiSettings(srcPath, dstPath string, packages []string) error {
+	filtered := make(map[string]any, len(piAllowedSettingsKeys)+1)
+	raw, err := os.ReadFile(srcPath)
+	switch {
+	case err == nil:
+		var src map[string]any
+		if json.Unmarshal(raw, &src) == nil {
+			for _, k := range piAllowedSettingsKeys {
+				if v, ok := src[k]; ok {
+					filtered[k] = v
+				}
+			}
+		}
+	case os.IsNotExist(err):
+	default:
+		return err
+	}
+	if len(packages) > 0 {
+		filtered["packages"] = packages
+	}
+	if len(filtered) == 0 {
+		return removeIfExists(dstPath)
+	}
+	out, err := json.MarshalIndent(filtered, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(dstPath, append(out, '\n'), 0o600)
+}
+
+func syncPiModels(hostDir, stateDir string, contextWindow int) error {
+	src, dst := filepath.Join(hostDir, "models.json"), filepath.Join(stateDir, "models.json")
+	if contextWindow <= 0 {
+		if fi, err := os.Lstat(dst); err == nil && fi.Mode()&os.ModeSymlink == 0 {
+			if err := removeIfExists(dst); err != nil {
+				return err
+			}
+		}
+		return syncFileSymlink(src, dst)
+	}
+	var settings struct {
+		DefaultProvider string `json:"defaultProvider"`
+		DefaultModel    string `json:"defaultModel"`
+	}
+	if raw, err := os.ReadFile(filepath.Join(hostDir, "settings.json")); err == nil {
+		_ = json.Unmarshal(raw, &settings)
+	}
+	if settings.DefaultProvider == "" || settings.DefaultModel == "" {
+		return syncFileSymlink(src, dst)
+	}
+	doc := map[string]any{}
+	if raw, err := os.ReadFile(src); err == nil {
+		_ = json.Unmarshal(raw, &doc)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	providers, _ := doc["providers"].(map[string]any)
+	if providers == nil {
+		providers = map[string]any{}
+		doc["providers"] = providers
+	}
+	prov, _ := providers[settings.DefaultProvider].(map[string]any)
+	if prov == nil {
+		prov = map[string]any{}
+		providers[settings.DefaultProvider] = prov
+	}
+	inline := false
+	if models, ok := prov["models"].([]any); ok {
+		for _, m := range models {
+			if entry, ok := m.(map[string]any); ok && entry["id"] == settings.DefaultModel {
+				entry["contextWindow"] = contextWindow
+				inline = true
+			}
+		}
+	}
+	if !inline {
+		overrides, _ := prov["modelOverrides"].(map[string]any)
+		if overrides == nil {
+			overrides = map[string]any{}
+			prov["modelOverrides"] = overrides
+		}
+		entry, _ := overrides[settings.DefaultModel].(map[string]any)
+		if entry == nil {
+			entry = map[string]any{}
+			overrides[settings.DefaultModel] = entry
+		}
+		entry["contextWindow"] = contextWindow
+	}
+	out, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := removeIfExists(dst); err != nil {
+		return err
+	}
+	return writeFileAtomic(dst, append(out, '\n'), 0o600)
 }
 
 func prepareClaude(stateDir string) (*PreparedIsolation, error) {
@@ -370,6 +519,39 @@ func syncFileSymlink(srcPath, dstPath string) error {
 	}
 	dir := filepath.Dir(dstPath)
 	tmpFile, err := os.CreateTemp(dir, ".ryn-link-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	_ = tmpFile.Close()
+	_ = os.Remove(tmpPath)
+
+	if err := os.Symlink(srcPath, tmpPath); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+func syncDirSymlink(srcPath, dstPath string) error {
+	if abs, err := filepath.Abs(srcPath); err == nil {
+		srcPath = abs
+	}
+	info, err := os.Stat(srcPath)
+	if err != nil || !info.IsDir() {
+		return nil
+	}
+	if target, err := os.Readlink(dstPath); err == nil && target == srcPath {
+		return nil
+	}
+	if err := removeIfExists(dstPath); err != nil {
+		return err
+	}
+	dir := filepath.Dir(dstPath)
+	tmpFile, err := os.CreateTemp(dir, ".ryn-dirlink-*")
 	if err != nil {
 		return err
 	}

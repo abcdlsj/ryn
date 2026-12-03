@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/abcdlsj/ryn"
-	_ "github.com/abcdlsj/ryn/adapter/agy"
+	"github.com/abcdlsj/ryn/adapter/agy"
 	"github.com/abcdlsj/ryn/recorder"
 	"github.com/abcdlsj/ryn/session"
 	ryntest "github.com/abcdlsj/ryn/testing"
@@ -446,5 +446,16 @@ func TestAgyBudgetAndProbe(t *testing.T) {
 	resP, err := sessP.RunTurn(context.Background(), ryn.Turn{Prompt: "need perm"})
 	if err != nil || resP.Text != "perm:opt-always" {
 		t.Fatalf("expected dynamic allow_always optionId 'opt-always', got res=%+v err=%v", resP, err)
+	}
+
+	// Verify per-model auto-compact & hard-recycle defaults.
+	if got := agy.ModelAutoCompactDefault("gemini-flash"); got != agy.DefaultAutoCompactLight {
+		t.Fatalf("flash auto-compact = %d, want %d", got, agy.DefaultAutoCompactLight)
+	}
+	if got := agy.ModelAutoCompactDefault("gemini-4-neon-high"); got != agy.DefaultAutoCompactFlagship {
+		t.Fatalf("neon auto-compact = %d, want %d", got, agy.DefaultAutoCompactFlagship)
+	}
+	if got := agy.ModelHardRecycleDefault("claude-sonnet"); got != agy.DefaultHardRecycleBalanced {
+		t.Fatalf("sonnet hard-recycle = %d, want %d", got, agy.DefaultHardRecycleBalanced)
 	}
 }

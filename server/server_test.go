@@ -461,3 +461,57 @@ func (a *trackingAdapter) Open(ctx context.Context, cfg ryn.Config) (ryn.Session
 	}
 	return s, err
 }
+
+func TestServerProtocolErrorHandlingAndSingleProbe(t *testing.T) {
+	c := startTestServer(t, server.Options{Fake: true})
+
+	// 1. Single-provider probe.
+	pResp := c.call("probe", map[string]any{"provider": "agy"})
+	if pResp.Error != nil {
+		t.Fatalf("single probe error: %+v", pResp.Error)
+	}
+	var probes []ryn.ProbeResult
+	if err := json.Unmarshal(pResp.Result, &probes); err != nil || len(probes) != 1 || probes[0].Provider != ryn.ProviderAgy {
+		t.Fatalf("unexpected single probe: %s err=%v", pResp.Result, err)
+	}
+
+	// 2. Unknown session_id across control methods returns -32000 with ErrInvalidConfig.
+	for _, m := range []string{"turn.start", "turn.steer", "turn.deliver", "turn.abort", "session.compact", "session.reset", "session.close"} {
+		resp := c.call(m, map[string]any{"session_id": "missing-sess", "prompt": "hi", "text": "hi"})
+		if resp.Error == nil || resp.Error.Code != -32000 {
+			t.Fatalf("method %s expected -32000 for unknown session, got %+v", m, resp)
+		}
+	}
+
+	// 3. Invalid params (-32602).
+	badParams := c.call("turn.start", map[string]any{"session_id": ""})
+	if badParams.Error == nil || badParams.Error.Code != -32602 {
+		t.Fatalf("expected -32602 for empty session_id, got %+v", badParams)
+	}
+
+	// 4. Non-graceful session.close.
+	openResp := c.call("session.open", map[string]any{"provider": "pi", "work_dir": t.TempDir()})
+	var openOut struct {
+		SessionID string `json:"session_id"`
+	}
+	_ = json.Unmarshal(openResp.Result, &openOut)
+	closeResp := c.call("session.close", map[string]any{"session_id": openOut.SessionID, "graceful": false})
+	if closeResp.Error != nil {
+		t.Fatalf("non-graceful close error: %+v", closeResp.Error)
+	}
+
+	// 5. Raw invalid JSON triggers -32700 Parse error without crashing server.
+	var outBuf, errBuf bytes.Buffer
+	rawSrv := server.New(server.Options{
+		In:     strings.NewReader("{bad-json\n{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"probe\"}\n"),
+		Out:    &outBuf,
+		ErrOut: &errBuf,
+		Fake:   true,
+	})
+	if err := rawSrv.Serve(context.Background()); err != nil {
+		t.Fatalf("Serve failed on bad input: %v", err)
+	}
+	if !strings.Contains(outBuf.String(), "-32700") || !strings.Contains(outBuf.String(), "-32600") {
+		t.Fatalf("expected -32700 and -32600 errors, got:\n%s", outBuf.String())
+	}
+}
