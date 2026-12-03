@@ -1,0 +1,490 @@
+package pi_test
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/abcdlsj/ryn"
+	_ "github.com/abcdlsj/ryn/adapter/pi"
+	"github.com/abcdlsj/ryn/recorder"
+	"github.com/abcdlsj/ryn/session"
+	ryntest "github.com/abcdlsj/ryn/testing"
+)
+
+func piHelperCmd(t *testing.T, mode, sessFile string) ([]string, map[string]string) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := []string{exe, "-test.run=^TestHelperPiProcess$", "--"}
+	env := map[string]string{
+		"GO_WANT_PI_HELPER": "1",
+		"PI_FAKE_MODE":      mode,
+		"PI_FAKE_SESSFILE":  sessFile,
+	}
+	return cmd, env
+}
+
+// TestHelperPiProcess simulates `pi --mode rpc` JSONL RPC.
+func TestHelperPiProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_PI_HELPER") != "1" {
+		return
+	}
+	mode := os.Getenv("PI_FAKE_MODE")
+	sessFile := os.Getenv("PI_FAKE_SESSFILE")
+
+	var sysFile string
+	var resumeFile string
+	for i := 0; i < len(os.Args); i++ {
+		switch os.Args[i] {
+		case "--version":
+			fmt.Println("pi 0.42.0-fake")
+			os.Exit(0)
+		case "--system-prompt":
+			if i+1 < len(os.Args) {
+				sysFile = os.Args[i+1]
+			}
+		case "--session":
+			if i+1 < len(os.Args) {
+				resumeFile = os.Args[i+1]
+			}
+		}
+	}
+
+	writeJSON := func(v any) {
+		b, _ := json.Marshal(v)
+		fmt.Println(string(b))
+	}
+
+	br := bufio.NewReader(os.Stdin)
+	statsTurn := 0
+	for {
+		line, err := br.ReadBytes('\n')
+		if err != nil {
+			os.Exit(0)
+		}
+		var req struct {
+			ID      string `json:"id"`
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(line, &req) != nil {
+			continue
+		}
+
+		switch req.Type {
+		case "get_state":
+			resolvedID := "claude-sonnet-4"
+			if mode == "model_mismatch" {
+				resolvedID = "fallback-other-model"
+			}
+			sf := sessFile
+			if resumeFile != "" {
+				sf = resumeFile
+			}
+			writeJSON(map[string]any{
+				"type":    "response",
+				"id":      req.ID,
+				"success": true,
+				"data": map[string]any{
+					"sessionFile": sf,
+					"model":       map[string]any{"provider": "anthropic", "id": resolvedID},
+				},
+			})
+
+		case "prompt":
+			writeJSON(map[string]any{"type": "response", "id": req.ID, "success": true, "data": map[string]any{}})
+			switch mode {
+			case "normal":
+				prefix := ""
+				if sysFile != "" {
+					if raw, err := os.ReadFile(sysFile); err == nil {
+						prefix = "[" + strings.TrimSpace(string(raw)) + "]"
+					}
+				}
+				if resumeFile != "" {
+					prefix += "[resumed]"
+				}
+				writeJSON(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "thinking_delta", "delta": "plan"}})
+				writeJSON(map[string]any{"type": "tool_execution_start", "toolCallId": "tc1", "toolName": "bash", "args": map[string]any{"cmd": "echo ok"}})
+				writeJSON(map[string]any{"type": "tool_execution_end", "toolCallId": "tc1", "toolName": "bash", "isError": false})
+				writeJSON(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": prefix + "pi:" + req.Message}})
+				writeJSON(map[string]any{"type": "agent_end", "aborted": false})
+
+			case "wait_steer_abort":
+				writeJSON(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": "running"}})
+
+			case "budget":
+				writeJSON(map[string]any{"type": "tool_execution_start", "toolCallId": "t1", "toolName": "bash"})
+				writeJSON(map[string]any{"type": "tool_execution_end", "toolCallId": "t1", "toolName": "bash"})
+				writeJSON(map[string]any{"type": "tool_execution_start", "toolCallId": "t2", "toolName": "bash"})
+
+			case "cumulative_stats":
+				writeJSON(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": "ok:" + req.Message}})
+				writeJSON(map[string]any{"type": "agent_end"})
+
+			case "agent_end_msg_error":
+				writeJSON(map[string]any{
+					"type": "agent_end",
+					"messages": []map[string]any{
+						{"role": "user", "content": "hi"},
+						{"role": "assistant", "stopReason": "error", "errorMessage": "rate limit hit"},
+					},
+				})
+
+			case "agent_end_msg_aborted":
+				writeJSON(map[string]any{
+					"type": "agent_end",
+					"messages": []map[string]any{
+						{"role": "user", "content": "hi"},
+						{"role": "assistant", "stopReason": "aborted"},
+					},
+				})
+			}
+
+		case "steer":
+			writeJSON(map[string]any{"type": "response", "id": req.ID, "success": true, "data": map[string]any{}})
+			writeJSON(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": "|steer:" + req.Message}})
+
+		case "abort":
+			writeJSON(map[string]any{"type": "response", "id": req.ID, "success": true, "data": map[string]any{}})
+			writeJSON(map[string]any{"type": "agent_end", "aborted": true})
+
+		case "compact":
+			writeJSON(map[string]any{"type": "response", "id": req.ID, "success": true, "data": map[string]any{"compacted": true}})
+
+		case "get_session_stats":
+			statsTurn++
+			if mode == "cumulative_stats" {
+				if statsTurn == 1 {
+					writeJSON(map[string]any{
+						"type":    "response",
+						"id":      req.ID,
+						"success": true,
+						"data": map[string]any{
+							"contextUsage": map[string]any{"tokens": 64000, "contextWindow": 128000},
+							"tokens":       map[string]any{"input": 500, "cacheRead": 100, "output": 80},
+						},
+					})
+				} else {
+					writeJSON(map[string]any{
+						"type":    "response",
+						"id":      req.ID,
+						"success": true,
+						"data": map[string]any{
+							"contextUsage": map[string]any{"tokens": 115200, "contextWindow": 128000},
+							"tokens":       map[string]any{"input": 900, "cacheRead": 150, "output": 140},
+						},
+					})
+				}
+				continue
+			}
+			writeJSON(map[string]any{
+				"type":    "response",
+				"id":      req.ID,
+				"success": true,
+				"data": map[string]any{
+					"contextWindow": 128000,
+					"tokens":        map[string]any{"input": 500, "cacheRead": 100, "output": 80, "total": 680},
+				},
+			})
+		}
+	}
+}
+
+func TestPiFullLifecycleRecorderAndReplay(t *testing.T) {
+	workDir := t.TempDir()
+	isoDir := t.TempDir()
+	sessFile := filepath.Join(t.TempDir(), "pi-session.jsonl")
+	if err := os.WriteFile(sessFile, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recPath := filepath.Join(t.TempDir(), "pi.jsonl")
+	rec, err := recorder.OpenFile(recPath, recorder.Options{
+		Header: &recorder.Header{Provider: ryn.ProviderPi, Model: "claude-sonnet-4"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cmd, env := piHelperCmd(t, "normal", sessFile)
+	sess, err := ryn.Open(context.Background(), ryn.Config{
+		Provider:  ryn.ProviderPi,
+		Command:   cmd,
+		WorkDir:   workDir,
+		Model:     "claude-sonnet-4",
+		Effort:    "medium",
+		Env:       env,
+		Isolation: ryn.Isolated(isoDir),
+		Recorder:  rec,
+	})
+	if err != nil {
+		t.Fatalf("ryn.Open pi failed: %v", err)
+	}
+
+	res, err := sess.RunTurn(context.Background(), ryn.Turn{
+		SystemPrompt: "SYS",
+		Prompt:       "hello pi",
+	})
+	if err != nil {
+		t.Fatalf("RunTurn failed: %v", err)
+	}
+	if res.Text != "[SYS]pi:hello pi" || res.Reasoning != "plan" || res.StopReason != ryn.StopReasonEndTurn {
+		t.Fatalf("unexpected TurnResult: %+v", res)
+	}
+	if res.Usage.InputTokens != 500 || res.Usage.ContextWindowTokens != 128000 {
+		t.Fatalf("unexpected usage: %+v", res.Usage)
+	}
+
+	ctrl, err := sess.Compact(context.Background())
+	if err != nil || ctrl.Status != ryn.ControlAccepted {
+		t.Fatalf("Compact failed: ctrl=%+v err=%v", ctrl, err)
+	}
+
+	if err := sess.GracefulClose(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	replayRes, err := ryntest.ReplayFile(context.Background(), recPath, ryntest.ReplayOptions{})
+	if err != nil {
+		t.Fatalf("ReplayFile failed: %v", err)
+	}
+	if len(replayRes.Turns) != 1 || replayRes.Turns[0].Text != "[SYS]pi:hello pi" {
+		t.Fatalf("unexpected replay turns: %+v", replayRes.Turns)
+	}
+}
+
+func TestPiSteerAbortModelMismatchAndResume(t *testing.T) {
+	// 1. Steer + Abort.
+	cmd, env := piHelperCmd(t, "wait_steer_abort", "")
+	sess, err := ryn.Open(context.Background(), ryn.Config{
+		Provider: ryn.ProviderPi,
+		Command:  cmd,
+		WorkDir:  t.TempDir(),
+		Env:      env,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	started := make(chan struct{})
+	steered := make(chan struct{})
+	done := make(chan struct{})
+	var res *ryn.TurnResult
+	var runErr error
+
+	go func() {
+		defer close(done)
+		res, runErr = sess.RunTurn(context.Background(), ryn.Turn{
+			Prompt: "long",
+			OnEvent: func(e ryn.Event) {
+				if e.Type == ryn.EventTextDelta && e.Text == "running" {
+					close(started)
+				}
+				if e.Type == ryn.EventTextDelta && strings.Contains(e.Text, "|steer:nudge") {
+					close(steered)
+				}
+			},
+		})
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for pi start")
+	}
+	if ctrl, err := sess.Steer(context.Background(), "nudge"); err != nil || ctrl.Status != ryn.ControlAccepted {
+		t.Fatalf("Steer failed: ctrl=%+v err=%v", ctrl, err)
+	}
+	select {
+	case <-steered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for pi steer")
+	}
+	if ctrl, err := sess.Abort(context.Background()); err != nil || ctrl.Status != ryn.ControlAccepted {
+		t.Fatalf("Abort failed: ctrl=%+v err=%v", ctrl, err)
+	}
+	<-done
+	if !ryn.IsCode(runErr, ryn.ErrAborted) || res.StopReason != ryn.StopReasonAborted {
+		t.Fatalf("expected ErrAborted, got res=%+v err=%v", res, runErr)
+	}
+
+	// 2. Strict model mismatch via get_state.
+	cmdM, envM := piHelperCmd(t, "model_mismatch", "")
+	sessM, err := ryn.Open(context.Background(), ryn.Config{
+		Provider: ryn.ProviderPi,
+		Command:  cmdM,
+		WorkDir:  t.TempDir(),
+		Model:    "claude-sonnet-4",
+		Env:      envM,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sessM.Close()
+	if _, err := sessM.RunTurn(context.Background(), ryn.Turn{Prompt: "hi"}); !ryn.IsCode(err, ryn.ErrModelMismatch) {
+		t.Fatalf("expected ErrModelMismatch, got %v", err)
+	}
+
+	// 3. Resume via FileStore.
+	store, err := session.NewFileStore(filepath.Join(t.TempDir(), "sessions.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessFile := filepath.Join(t.TempDir(), "sess.jsonl")
+	if err := os.WriteFile(sessFile, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	workDir := t.TempDir()
+	cmdR, envR := piHelperCmd(t, "normal", sessFile)
+	cfgR := ryn.Config{
+		Provider:     ryn.ProviderPi,
+		Command:      cmdR,
+		WorkDir:      workDir,
+		Env:          envR,
+		SessionStore: store,
+		SessionKey:   "pi-1",
+	}
+	s1, err := ryn.Open(context.Background(), cfgR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s1.RunTurn(context.Background(), ryn.Turn{Prompt: "t1"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = s1.Close()
+
+	s2, err := ryn.Open(context.Background(), cfgR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	r2, err := s2.RunTurn(context.Background(), ryn.Turn{Prompt: "t2"})
+	if err != nil || !strings.Contains(r2.Text, "[resumed]") {
+		t.Fatalf("expected resumed session marker, got r2=%+v err=%v", r2, err)
+	}
+}
+
+func TestPiGuardrailBudgetAndProbe(t *testing.T) {
+	cmd, env := piHelperCmd(t, "budget", "")
+	sess, err := ryn.Open(context.Background(), ryn.Config{
+		Provider:   ryn.ProviderPi,
+		Command:    cmd,
+		WorkDir:    t.TempDir(),
+		Env:        env,
+		Guardrails: ryn.GuardrailsConfig{MaxToolCallsPerTurn: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	res, err := sess.RunTurn(context.Background(), ryn.Turn{Prompt: "two tools"})
+	if !ryn.IsCode(err, ryn.ErrBudgetExceeded) || res.StopReason != ryn.StopReasonBudgetExceeded {
+		t.Fatalf("expected ErrBudgetExceeded, got res=%+v err=%v", res, err)
+	}
+
+	t.Setenv("GO_WANT_PI_HELPER", "1")
+	exe, _ := os.Executable()
+	pr := ryn.Probe(context.Background(), ryn.ProviderPi, exe, "-test.run=^TestHelperPiProcess$", "--")
+	if !pr.Installed || !strings.Contains(pr.Version, "0.42.0-fake") {
+		t.Fatalf("unexpected probe: %+v", pr)
+	}
+}
+
+func TestPiContextUsageCumulativeDeltaAndAgentEndMessages(t *testing.T) {
+	// 1. Nested contextUsage + cumulative token delta + ContextSoftRatio guardrail.
+	cmd, env := piHelperCmd(t, "cumulative_stats", "")
+	sess, err := ryn.Open(context.Background(), ryn.Config{
+		Provider: ryn.ProviderPi,
+		Command:  cmd,
+		WorkDir:  t.TempDir(),
+		Env:      env,
+		Guardrails: ryn.GuardrailsConfig{
+			ContextUsageWarnRatio: 0.85,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	r1, err := sess.RunTurn(context.Background(), ryn.Turn{Prompt: "t1"})
+	if err != nil {
+		t.Fatalf("turn 1 failed: %v", err)
+	}
+	if r1.Usage.InputTokens != 500 || r1.Usage.CachedInputTokens != 100 || r1.Usage.OutputTokens != 80 {
+		t.Fatalf("unexpected turn 1 usage: %+v", r1.Usage)
+	}
+	if r1.Usage.ContextWindowTokens != 128000 || r1.Usage.ContextRatio < 0.49 || r1.Usage.ContextRatio > 0.51 {
+		t.Fatalf("unexpected turn 1 context ratio: %+v", r1.Usage)
+	}
+
+	var sawSoftGuardrail bool
+	r2, err := sess.RunTurn(context.Background(), ryn.Turn{
+		Prompt: "t2",
+		OnEvent: func(e ryn.Event) {
+			if e.Type == ryn.EventGuardrail && strings.Contains(e.Message, "warn threshold") {
+				sawSoftGuardrail = true
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("turn 2 failed: %v", err)
+	}
+	if r2.Usage.InputTokens != 400 || r2.Usage.CachedInputTokens != 50 || r2.Usage.OutputTokens != 60 {
+		t.Fatalf("expected turn 2 delta usage (400/50/60), got %+v", r2.Usage)
+	}
+	if !sawSoftGuardrail {
+		t.Fatalf("expected ContextSoftRatio guardrail event on 90%% context usage, got ratio=%v", r2.Usage.ContextRatio)
+	}
+	m := sess.Metrics()
+	if m.TotalUsage.InputTokens != 900 || m.TotalUsage.CachedInputTokens != 150 || m.TotalUsage.OutputTokens != 140 {
+		t.Fatalf("expected non-double-counted cumulative metrics (900/150/140), got %+v", m.TotalUsage)
+	}
+
+	// 2. agent_end assistant message with stopReason="error" & errorMessage.
+	cmdE, envE := piHelperCmd(t, "agent_end_msg_error", "")
+	sessE, err := ryn.Open(context.Background(), ryn.Config{
+		Provider: ryn.ProviderPi,
+		Command:  cmdE,
+		WorkDir:  t.TempDir(),
+		Env:      envE,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sessE.Close()
+	resE, errE := sessE.RunTurn(context.Background(), ryn.Turn{Prompt: "trigger error"})
+	if !ryn.IsCode(errE, ryn.ErrProtocolError) || resE.StopReason != ryn.StopReasonError || !strings.Contains(errE.Error(), "rate limit hit") {
+		t.Fatalf("expected assistant message error, got res=%+v err=%v", resE, errE)
+	}
+
+	// 3. agent_end assistant message with stopReason="aborted".
+	cmdA, envA := piHelperCmd(t, "agent_end_msg_aborted", "")
+	sessA, err := ryn.Open(context.Background(), ryn.Config{
+		Provider: ryn.ProviderPi,
+		Command:  cmdA,
+		WorkDir:  t.TempDir(),
+		Env:      envA,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sessA.Close()
+	resA, errA := sessA.RunTurn(context.Background(), ryn.Turn{Prompt: "trigger abort"})
+	if !ryn.IsCode(errA, ryn.ErrAborted) || resA.StopReason != ryn.StopReasonAborted {
+		t.Fatalf("expected assistant message abort, got res=%+v err=%v", resA, errA)
+	}
+}

@@ -1,0 +1,1146 @@
+// Package agy implements the native ryn adapter for Google Antigravity CLI
+// via `agy acp` (ACP JSON-RPC 2.0 + _meta.antigravity extensions).
+package agy
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/abcdlsj/ryn"
+	"github.com/abcdlsj/ryn/adapter"
+	"github.com/abcdlsj/ryn/isolation"
+	"github.com/abcdlsj/ryn/proc"
+	"github.com/abcdlsj/ryn/session"
+)
+
+const (
+	defaultBin        = "agy"
+	rpcTimeout        = 30 * time.Second
+	configTimeout     = 15 * time.Second
+	defaultGraceClose = 2 * time.Second
+	stderrTailLimit   = 2048
+)
+
+var sessionSeq atomic.Uint64
+
+func init() {
+	adapter.MustRegister(NewFactory())
+}
+
+// Capabilities returns the exact capabilities of the agy acp adapter.
+// Compact is honestly declared false (agy relies on env auto-compact).
+func Capabilities() ryn.Capabilities {
+	return ryn.Capabilities{
+		SystemPromptMode: ryn.SystemPromptAppend,
+		Resume:           true,
+		Steer:            true,
+		Abort:            true,
+		Compact:          false,
+		TokenUsage:       true,
+		ModelStrictCheck: true,
+		Effort:           true,
+		Isolation:        true,
+	}
+}
+
+// Factory implements ryn.AdapterFactory for ProviderAgy.
+type Factory struct{}
+
+// NewFactory returns a new agy AdapterFactory.
+func NewFactory() *Factory { return &Factory{} }
+
+func (f *Factory) Provider() ryn.Provider         { return ryn.ProviderAgy }
+func (f *Factory) Capabilities() ryn.Capabilities { return Capabilities() }
+
+func (f *Factory) Probe(ctx context.Context, commandPrefix ...string) ryn.ProbeResult {
+	return adapter.ProbeBinary(ctx, ryn.ProviderAgy, Capabilities(), defaultBin, []string{"--version"}, commandPrefix...)
+}
+
+func (f *Factory) Open(ctx context.Context, cfg ryn.Config) (ryn.Session, error) {
+	prep, err := isolation.Prepare(ryn.ProviderAgy, cfg.Isolation)
+	if err != nil {
+		return nil, err
+	}
+
+	id := fmt.Sprintf("agy-%d", sessionSeq.Add(1))
+	s := &Session{
+		id:         id,
+		cfg:        cfg,
+		caps:       Capabilities(),
+		iso:        prep,
+		metrics:    ryn.NewMetricsCollector(id, ryn.ProviderAgy),
+		guardrails: ryn.NewGuardrailTracker(cfg.Guardrails),
+		closedCh:   make(chan struct{}),
+	}
+	if cfg.Observer != nil {
+		cfg.Observer.OnSessionOpen(ctx, s.sessionInfo())
+	}
+	return s, nil
+}
+
+// activeTurn coordinates concurrent in-flight Steer (via concurrent session/prompt
+// takeover) with the single RunTurn loop.
+type activeTurn struct {
+	rp        *agyProcess
+	sessionID string
+	turnID    string
+
+	mu        sync.Mutex
+	closed    bool
+	currentCh chan agyResp
+	cleanup   func()
+	swapped   chan struct{}
+}
+
+func (h *activeTurn) swap(newCh chan agyResp, newCleanup func()) {
+	h.mu.Lock()
+	oldCleanup := h.cleanup
+	h.currentCh = newCh
+	h.cleanup = newCleanup
+	h.mu.Unlock()
+
+	if oldCleanup != nil {
+		oldCleanup()
+	}
+	select {
+	case h.swapped <- struct{}{}:
+	default:
+	}
+}
+
+func (h *activeTurn) current() chan agyResp {
+	h.mu.Lock()
+	ch := h.currentCh
+	h.mu.Unlock()
+	return ch
+}
+
+func (h *activeTurn) finish() {
+	h.mu.Lock()
+	h.closed = true
+	cleanup := h.cleanup
+	h.cleanup = nil
+	h.mu.Unlock()
+	if cleanup != nil {
+		cleanup()
+	}
+}
+
+// Session drives a persistent `agy acp` stdio subprocess.
+type Session struct {
+	mu sync.Mutex
+
+	id         string
+	cfg        ryn.Config
+	caps       ryn.Capabilities
+	iso        *isolation.PreparedIsolation
+	metrics    *ryn.MetricsCollector
+	guardrails *ryn.GuardrailTracker
+
+	rp             *agyProcess
+	acpSessionID   string
+	sysPromptHash  string
+	canResume      bool
+	canLoad        bool
+	turnCounter    uint64
+	eventSeq       atomic.Uint64
+	active         atomic.Pointer[activeTurn]
+	deliveredMu    sync.Mutex
+	deliveredQueue []string
+
+	closeOnce sync.Once
+	closedCh  chan struct{}
+}
+
+func (s *Session) sessionInfo() ryn.SessionInfo {
+	return ryn.SessionInfo{
+		SessionID:    s.id,
+		Provider:     ryn.ProviderAgy,
+		Model:        s.cfg.Model,
+		WorkDir:      s.cfg.WorkDir,
+		Capabilities: s.caps,
+	}
+}
+
+func (s *Session) ID() string                     { return s.id }
+func (s *Session) Provider() ryn.Provider         { return ryn.ProviderAgy }
+func (s *Session) Capabilities() ryn.Capabilities { return s.caps }
+func (s *Session) Metrics() ryn.SessionMetrics    { return s.metrics.Snapshot() }
+
+func (s *Session) isClosed() bool {
+	select {
+	case <-s.closedCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Session) nextSeq() uint64 { return s.eventSeq.Add(1) }
+
+func (s *Session) recordFrame(dir ryn.RawFrameDirection, turnID string, payload []byte) {
+	if s.cfg.Recorder == nil && s.cfg.RawFrameSink == nil {
+		return
+	}
+	cp := make([]byte, len(payload))
+	copy(cp, payload)
+	frame := ryn.RawFrame{
+		Timestamp: time.Now().UTC(),
+		SessionID: s.id,
+		TurnID:    turnID,
+		Provider:  ryn.ProviderAgy,
+		Direction: dir,
+		Payload:   cp,
+		ByteLen:   len(cp),
+	}
+	if s.cfg.Recorder != nil {
+		_ = s.cfg.Recorder.RecordFrame(frame)
+	}
+	if s.cfg.RawFrameSink != nil {
+		s.cfg.RawFrameSink(frame)
+	}
+}
+
+func (s *Session) ensureStartedLocked(ctx context.Context) error {
+	if s.rp != nil && !s.rp.exited() {
+		return nil
+	}
+	s.stopLocked(0)
+	if s.isClosed() {
+		return ryn.NewError(ryn.ErrProcessExited, ryn.ProviderAgy, "start", "session is closed")
+	}
+
+	args := []string{"acp"}
+	args = append(args, s.iso.ExtraArgs...)
+	args = append(args, "--dangerously-skip-permissions")
+
+	env := make(map[string]string, len(s.iso.Env)+len(s.cfg.Env))
+	maps.Copy(env, s.iso.Env)
+	maps.Copy(env, s.cfg.Env)
+
+	p, err := proc.Start(context.Background(), proc.Spec{
+		CommandPrefix: s.cfg.Command,
+		DefaultBin:    defaultBin,
+		Args:          args,
+		WorkDir:       s.cfg.WorkDir,
+		ExtraEnv:      env,
+		EnvOptions: proc.EnvOptions{
+			StripKeys: s.iso.StripEnvKeys,
+		},
+	})
+	if err != nil {
+		if errors.Is(err, proc.ErrBinaryNotFound) {
+			return ryn.WrapError(ryn.ErrBinaryNotFound, ryn.ProviderAgy, "start", "agy binary not found", err)
+		}
+		if errors.Is(err, proc.ErrWorkDirInvalid) {
+			return ryn.WrapError(ryn.ErrWorkDirInvalid, ryn.ProviderAgy, "start", "invalid workdir", err)
+		}
+		return ryn.WrapError(ryn.ErrProcessStartFailed, ryn.ProviderAgy, "start", "failed to start agy acp", err)
+	}
+
+	rp := newAgyProcess(p, func(dir ryn.RawFrameDirection, data []byte) {
+		var turnID string
+		if h := s.active.Load(); h != nil {
+			turnID = h.turnID
+		}
+		s.recordFrame(dir, turnID, data)
+	})
+	s.rp = rp
+
+	initCtx, cancel := context.WithTimeout(ctx, rpcTimeout)
+	res, err := rp.call(initCtx, "initialize", map[string]any{
+		"protocolVersion": 1,
+		"clientInfo":      map[string]any{"name": "ryn", "version": "0.1.0"},
+	})
+	cancel()
+	if err != nil {
+		s.stopLocked(0)
+		return s.wrapProcessError("agy acp initialize failed", err, rp)
+	}
+
+	var initOut struct {
+		AgentCapabilities struct {
+			LoadSession         bool `json:"loadSession"`
+			SessionCapabilities *struct {
+				Resume any `json:"resume"`
+			} `json:"sessionCapabilities"`
+		} `json:"agentCapabilities"`
+	}
+	_ = json.Unmarshal(res, &initOut)
+	s.canLoad = initOut.AgentCapabilities.LoadSession
+	s.canResume = initOut.AgentCapabilities.SessionCapabilities != nil && initOut.AgentCapabilities.SessionCapabilities.Resume != nil
+	return nil
+}
+
+func sessionMeta(systemPrompt string) map[string]any {
+	if strings.TrimSpace(systemPrompt) == "" {
+		return nil
+	}
+	return map[string]any{
+		"antigravity": map[string]any{
+			"systemPrompt": map[string]any{
+				"append": systemPrompt,
+			},
+		},
+	}
+}
+
+func (s *Session) openAgySessionLocked(ctx context.Context, systemPrompt string) error {
+	fp := session.FingerprintFromConfig(s.cfg, systemPrompt)
+
+	if (s.canResume || s.canLoad) && s.cfg.SessionStore != nil && strings.TrimSpace(s.cfg.SessionKey) != "" {
+		dec, err := session.ResolveResume(s.cfg.SessionStore, ryn.ProviderAgy, s.cfg.SessionKey, fp, session.ResumeFallback)
+		if err != nil {
+			return err
+		}
+		if dec.Action == session.ResumeActionUse && dec.ProviderSessionID != "" {
+			methods := make([]string, 0, 2)
+			if s.canResume {
+				methods = append(methods, "session/resume")
+			}
+			if s.canLoad {
+				methods = append(methods, "session/load")
+			}
+
+			for _, method := range methods {
+				params := map[string]any{
+					"sessionId":  dec.ProviderSessionID,
+					"cwd":        s.cfg.WorkDir,
+					"mcpServers": []any{},
+				}
+				if meta := sessionMeta(systemPrompt); meta != nil {
+					params["_meta"] = meta
+				}
+				rCtx, cancel := context.WithTimeout(ctx, rpcTimeout)
+				_, err := s.rp.call(rCtx, method, params)
+				cancel()
+				if err == nil {
+					s.acpSessionID = dec.ProviderSessionID
+					s.sysPromptHash = session.HashSystemPrompt(systemPrompt)
+					if err := s.applyConfigOptionsLocked(ctx); err != nil {
+						s.stopLocked(0)
+						return err
+					}
+					return nil
+				}
+				if s.rp.exited() {
+					_ = s.cfg.SessionStore.Delete(s.cfg.SessionKey)
+					s.stopLocked(0)
+					return s.wrapProcessError("agy "+method+" failed", err, s.rp)
+				}
+			}
+			// Neither resume nor load succeeded; invalidate and create fresh session.
+			_ = s.cfg.SessionStore.Delete(s.cfg.SessionKey)
+		}
+	}
+
+	params := map[string]any{
+		"cwd":        s.cfg.WorkDir,
+		"mcpServers": []any{},
+	}
+	if meta := sessionMeta(systemPrompt); meta != nil {
+		params["_meta"] = meta
+	}
+	nCtx, cancel := context.WithTimeout(ctx, rpcTimeout)
+	res, err := s.rp.call(nCtx, "session/new", params)
+	cancel()
+	if err != nil {
+		s.stopLocked(0)
+		return s.wrapProcessError("agy session/new failed", err, s.rp)
+	}
+	var out struct {
+		SessionID string `json:"sessionId"`
+	}
+	if json.Unmarshal(res, &out) != nil || out.SessionID == "" {
+		s.stopLocked(0)
+		return ryn.NewError(ryn.ErrProtocolError, ryn.ProviderAgy, "session/new", "missing sessionId in response")
+	}
+	s.acpSessionID = out.SessionID
+	s.sysPromptHash = session.HashSystemPrompt(systemPrompt)
+
+	if err := s.applyConfigOptionsLocked(ctx); err != nil {
+		s.stopLocked(0)
+		return err
+	}
+	_ = session.Save(s.cfg.SessionStore, s.cfg.SessionKey, out.SessionID, fp)
+	return nil
+}
+
+func (s *Session) applyConfigOptionsLocked(ctx context.Context) error {
+	if model := strings.TrimSpace(s.cfg.Model); model != "" {
+		cCtx, cancel := context.WithTimeout(ctx, configTimeout)
+		_, err := s.rp.call(cCtx, "session/set_config_option", map[string]any{
+			"sessionId": s.acpSessionID,
+			"configId":  "model",
+			"value":     model,
+		})
+		cancel()
+		if err != nil {
+			return ryn.WrapError(ryn.ErrModelMismatch, ryn.ProviderAgy, "set_config_option",
+				fmt.Sprintf("agy rejected model %q", model), err)
+		}
+	}
+	if effort := strings.TrimSpace(s.cfg.Effort); effort != "" {
+		cCtx, cancel := context.WithTimeout(ctx, configTimeout)
+		_, err := s.rp.call(cCtx, "session/set_config_option", map[string]any{
+			"sessionId": s.acpSessionID,
+			"configId":  "thought_level",
+			"value":     effort,
+		})
+		cancel()
+		if err != nil {
+			return ryn.WrapError(ryn.ErrInvalidConfig, ryn.ProviderAgy, "set_config_option",
+				fmt.Sprintf("agy rejected effort %q", effort), err)
+		}
+	}
+	return nil
+}
+
+func (s *Session) drainDelivered() string {
+	s.deliveredMu.Lock()
+	defer s.deliveredMu.Unlock()
+	if len(s.deliveredQueue) == 0 {
+		return ""
+	}
+	joined := strings.Join(s.deliveredQueue, "\n")
+	s.deliveredQueue = nil
+	return joined
+}
+
+// RunTurn executes a turn on `agy acp`, supporting concurrent session/prompt Steer takeover.
+func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.isClosed() {
+		return nil, ryn.NewError(ryn.ErrProcessExited, ryn.ProviderAgy, "run_turn", "session is closed")
+	}
+
+	wantHash := session.HashSystemPrompt(turn.SystemPrompt)
+	if s.acpSessionID != "" && s.sysPromptHash != wantHash {
+		s.stopLocked(0)
+	}
+
+	if err := s.ensureStartedLocked(ctx); err != nil {
+		return nil, err
+	}
+	if s.acpSessionID == "" {
+		if err := s.openAgySessionLocked(ctx, turn.SystemPrompt); err != nil {
+			return nil, err
+		}
+	}
+
+	promptText := turn.Prompt
+	if queued := s.drainDelivered(); queued != "" {
+		if promptText != "" {
+			promptText = queued + "\n\n" + promptText
+		} else {
+			promptText = queued
+		}
+	}
+
+	rp := s.rp
+	s.turnCounter++
+	turnID := fmt.Sprintf("turn-%d", s.turnCounter)
+	startTime := time.Now().UTC()
+
+	s.guardrails.ResetTurn()
+	s.metrics.StartTurn(turnID, startTime)
+	if s.cfg.Observer != nil {
+		s.cfg.Observer.OnTurnStart(ctx, ryn.TurnInfo{
+			SessionID: s.id,
+			TurnID:    turnID,
+			Provider:  ryn.ProviderAgy,
+			Model:     s.cfg.Model,
+		})
+	}
+
+	var (
+		textBuf       strings.Builder
+		reasoningBuf  strings.Builder
+		turnUsage     ryn.Usage
+		toolStarts    = make(map[string]time.Time)
+		toolNames     = make(map[string]string)
+		budgetTripped bool
+		budgetMsg     string
+	)
+
+	emit := func(ev ryn.Event) {
+		ev.Seq = s.nextSeq()
+		if ev.Timestamp.IsZero() {
+			ev.Timestamp = time.Now().UTC()
+		}
+		ev.SessionID = s.id
+		ev.TurnID = turnID
+		ev.Provider = ryn.ProviderAgy
+		if ev.Model == "" {
+			ev.Model = s.cfg.Model
+		}
+		s.metrics.ObserveEvent(ev)
+		if s.cfg.Recorder != nil {
+			_ = s.cfg.Recorder.RecordEvent(ev)
+		}
+		if s.cfg.Observer != nil {
+			s.cfg.Observer.OnEvent(ctx, ev)
+		}
+		if turn.OnEvent != nil {
+			turn.OnEvent(ev)
+		}
+	}
+
+	emit(ryn.Event{Timestamp: startTime, Type: ryn.EventTurnStarted})
+
+	q := newUpdateQueue()
+	updateFn := func(params json.RawMessage) { q.push(params) }
+	rp.onUpdate.Store(&updateFn)
+	defer rp.onUpdate.Store(nil)
+
+	initCh, initCleanup, err := rp.startCall("session/prompt", map[string]any{
+		"sessionId": s.acpSessionID,
+		"prompt":    []map[string]any{{"type": "text", "text": promptText}},
+	})
+	if err != nil {
+		s.stopLocked(0)
+		return nil, s.wrapProcessError("agy session/prompt write failed", err, rp)
+	}
+
+	handle := &activeTurn{
+		rp:        rp,
+		sessionID: s.acpSessionID,
+		turnID:    turnID,
+		currentCh: initCh,
+		cleanup:   initCleanup,
+		swapped:   make(chan struct{}, 1),
+	}
+	s.active.Store(handle)
+	defer func() {
+		s.active.Store(nil)
+		handle.finish()
+	}()
+
+	handleUpdate := func(raw json.RawMessage) {
+		var u struct {
+			SessionID string `json:"sessionId"`
+			Update    struct {
+				SessionUpdate string `json:"sessionUpdate"`
+				Content       *struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+				ToolCallID string `json:"toolCallId"`
+				Title      string `json:"title"`
+				Kind       string `json:"kind"`
+				Status     string `json:"status"`
+				Used       int64  `json:"used"`
+				Size       int64  `json:"size"`
+			} `json:"update"`
+		}
+		if json.Unmarshal(raw, &u) != nil {
+			return
+		}
+		if u.SessionID != "" && u.SessionID != s.acpSessionID {
+			return
+		}
+		switch u.Update.SessionUpdate {
+		case "agent_message_chunk":
+			if u.Update.Content != nil && u.Update.Content.Text != "" {
+				textBuf.WriteString(u.Update.Content.Text)
+				emit(ryn.Event{Type: ryn.EventTextDelta, Text: u.Update.Content.Text})
+			}
+		case "agent_thought_chunk":
+			if u.Update.Content != nil && u.Update.Content.Text != "" {
+				reasoningBuf.WriteString(u.Update.Content.Text)
+				emit(ryn.Event{Type: ryn.EventReasoningDelta, Text: u.Update.Content.Text})
+			}
+		case "tool_call":
+			if sig := s.guardrails.OnToolCall(); sig != nil && sig.Abort && !budgetTripped {
+				budgetTripped = true
+				budgetMsg = sig.Message
+				emit(ryn.Event{Type: ryn.EventGuardrail, ErrorCode: sig.Code, Message: sig.Message})
+				_ = rp.notify("session/cancel", map[string]any{"sessionId": s.acpSessionID})
+				return
+			}
+			now := time.Now().UTC()
+			name := u.Update.Title
+			if name == "" {
+				name = u.Update.Kind
+			}
+			if name == "" {
+				name = "tool"
+			}
+			if u.Update.ToolCallID != "" {
+				toolStarts[u.Update.ToolCallID] = now
+				toolNames[u.Update.ToolCallID] = name
+			}
+			emit(ryn.Event{
+				Timestamp:  now,
+				Type:       ryn.EventToolStarted,
+				ToolCallID: u.Update.ToolCallID,
+				ToolName:   name,
+			})
+		case "tool_call_update":
+			if u.Update.Status == "completed" || u.Update.Status == "failed" {
+				now := time.Now().UTC()
+				var durMs int64
+				if started, ok := toolStarts[u.Update.ToolCallID]; ok {
+					durMs = now.Sub(started).Milliseconds()
+					delete(toolStarts, u.Update.ToolCallID)
+				}
+				name := toolNames[u.Update.ToolCallID]
+				if name == "" {
+					name = "tool"
+				}
+				delete(toolNames, u.Update.ToolCallID)
+				var toolErr string
+				if u.Update.Status == "failed" {
+					toolErr = "tool failed"
+				}
+				emit(ryn.Event{
+					Timestamp:  now,
+					Type:       ryn.EventToolEnded,
+					ToolCallID: u.Update.ToolCallID,
+					ToolName:   name,
+					ToolError:  toolErr,
+					DurationMs: durMs,
+				})
+			}
+		case "usage_update":
+			if u.Update.Used > 0 || u.Update.Size > 0 {
+				turnUsage.InputTokens = u.Update.Used
+				if u.Update.Size > 0 {
+					turnUsage.ContextWindowTokens = u.Update.Size
+					turnUsage.ContextRatio = float64(u.Update.Used) / float64(u.Update.Size)
+				}
+				uCopy := turnUsage
+				emit(ryn.Event{Type: ryn.EventUsage, Usage: &uCopy})
+				for _, sig := range s.guardrails.OnUsage(turnUsage) {
+					emit(ryn.Event{Type: ryn.EventGuardrail, ErrorCode: sig.Code, Message: sig.Message})
+				}
+			}
+		}
+	}
+
+	var (
+		done       bool
+		runErr     error
+		stopReason ryn.StopReason
+	)
+
+	for !done {
+		if items := q.drain(); len(items) > 0 {
+			for _, raw := range items {
+				handleUpdate(raw)
+			}
+			continue
+		}
+		curCh := handle.current()
+		select {
+		case <-q.signal:
+		case <-handle.swapped:
+			// Steer swapped active prompt RPC channel; loop to select on new channel.
+		case r := <-curCh:
+			// Ignore if a steer already replaced curCh right before select picked it.
+			if handle.current() != curCh {
+				continue
+			}
+			for _, raw := range q.drain() {
+				handleUpdate(raw)
+			}
+			if budgetTripped {
+				stopReason = ryn.StopReasonBudgetExceeded
+				runErr = ryn.NewError(ryn.ErrBudgetExceeded, ryn.ProviderAgy, "run_turn", budgetMsg)
+			} else if r.err != nil {
+				stopReason = ryn.StopReasonError
+				runErr = ryn.WrapError(ryn.ErrProtocolError, ryn.ProviderAgy, "session/prompt", "agy prompt failed", r.err)
+				emit(ryn.Event{Type: ryn.EventError, ErrorCode: ryn.ErrProtocolError, Message: ryn.RedactText(r.err.Error())})
+			} else {
+				var out struct {
+					StopReason string `json:"stopReason"`
+					Usage      *struct {
+						InputTokens  int64 `json:"inputTokens"`
+						CachedTokens int64 `json:"cachedReadTokens"`
+						OutputTokens int64 `json:"outputTokens"`
+					} `json:"usage"`
+				}
+				_ = json.Unmarshal(r.result, &out)
+				if out.Usage != nil {
+					turnUsage.InputTokens = out.Usage.InputTokens
+					turnUsage.CachedInputTokens = out.Usage.CachedTokens
+					turnUsage.OutputTokens = out.Usage.OutputTokens
+					uCopy := turnUsage
+					emit(ryn.Event{Type: ryn.EventUsage, Usage: &uCopy})
+				}
+				if out.StopReason == "cancelled" {
+					stopReason = ryn.StopReasonAborted
+					runErr = ryn.NewError(ryn.ErrAborted, ryn.ProviderAgy, "run_turn", "agy turn cancelled")
+				} else {
+					stopReason = ryn.StopReasonEndTurn
+				}
+			}
+			done = true
+		case <-ctx.Done():
+			_ = rp.notify("session/cancel", map[string]any{"sessionId": s.acpSessionID})
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				stopReason = ryn.StopReasonTimeout
+				runErr = ryn.WrapError(ryn.ErrTimeout, ryn.ProviderAgy, "run_turn", "turn timed out", ctx.Err())
+			} else {
+				stopReason = ryn.StopReasonAborted
+				runErr = ryn.WrapError(ryn.ErrAborted, ryn.ProviderAgy, "run_turn", "turn canceled", ctx.Err())
+			}
+			done = true
+		case <-rp.done:
+			s.stopLocked(0)
+			stopReason = ryn.StopReasonError
+			runErr = s.wrapProcessError("agy process exited during turn", rp.readErr, rp)
+			done = true
+		}
+	}
+
+	endTime := time.Now().UTC()
+	var errCode ryn.ErrorCode
+	if runErr != nil {
+		errCode = ryn.CodeOf(runErr)
+	}
+	uCopy := turnUsage
+	emit(ryn.Event{
+		Timestamp:  endTime,
+		Type:       ryn.EventTurnCompleted,
+		StopReason: stopReason,
+		ErrorCode:  errCode,
+		Usage:      &uCopy,
+	})
+
+	tm := s.metrics.EndTurn(endTime, stopReason, errCode)
+	result := &ryn.TurnResult{
+		SessionID:  s.id,
+		TurnID:     turnID,
+		Provider:   ryn.ProviderAgy,
+		Model:      s.cfg.Model,
+		Text:       textBuf.String(),
+		Reasoning:  reasoningBuf.String(),
+		StopReason: stopReason,
+		Usage:      turnUsage,
+		Metrics:    tm,
+	}
+	if s.cfg.Observer != nil {
+		s.cfg.Observer.OnTurnEnd(ctx, result, runErr)
+	}
+	return result, runErr
+}
+
+// Steer sends a concurrent `session/prompt` takeover on the active agy session.
+func (s *Session) Steer(_ context.Context, text string) (ryn.ControlResult, error) {
+	if s.isClosed() {
+		return ryn.ControlResult{Status: ryn.ControlRejected, Reason: "session closed"},
+			ryn.NewError(ryn.ErrProcessExited, ryn.ProviderAgy, "steer", "session is closed")
+	}
+	h := s.active.Load()
+	if h == nil || h.rp == nil || h.sessionID == "" {
+		return ryn.ControlResult{Status: ryn.ControlRejected, Reason: "no active turn"},
+			ryn.NewError(ryn.ErrNoActiveTurn, ryn.ProviderAgy, "steer", "no active turn to steer")
+	}
+	newCh, newCleanup, err := h.rp.startCall("session/prompt", map[string]any{
+		"sessionId": h.sessionID,
+		"prompt":    []map[string]any{{"type": "text", "text": text}},
+	})
+	if err != nil {
+		return ryn.ControlResult{Status: ryn.ControlRejected, Reason: ryn.RedactText(err.Error())},
+			ryn.WrapError(ryn.ErrProcessExited, ryn.ProviderAgy, "steer", "agy steer write failed", err)
+	}
+	h.swap(newCh, newCleanup)
+	s.metrics.RecordSteer()
+	return ryn.ControlResult{Status: ryn.ControlAccepted}, nil
+}
+
+// Deliver steers if a turn is active, otherwise queues text for the next RunTurn.
+func (s *Session) Deliver(ctx context.Context, text string) (ryn.ControlResult, error) {
+	if s.isClosed() {
+		return ryn.ControlResult{Status: ryn.ControlRejected, Reason: "session closed"},
+			ryn.NewError(ryn.ErrProcessExited, ryn.ProviderAgy, "deliver", "session is closed")
+	}
+	if s.active.Load() != nil {
+		return s.Steer(ctx, text)
+	}
+	s.deliveredMu.Lock()
+	s.deliveredQueue = append(s.deliveredQueue, text)
+	s.deliveredMu.Unlock()
+	return ryn.ControlResult{Status: ryn.ControlQueued, Reason: "queued for next turn"}, nil
+}
+
+// Abort sends `session/cancel` to stop the active turn.
+func (s *Session) Abort(_ context.Context) (ryn.ControlResult, error) {
+	h := s.active.Load()
+	if h == nil || h.rp == nil || h.sessionID == "" {
+		return ryn.ControlResult{Status: ryn.ControlRejected, Reason: "no active turn"},
+			ryn.NewError(ryn.ErrNoActiveTurn, ryn.ProviderAgy, "abort", "no active turn to abort")
+	}
+	if err := h.rp.notify("session/cancel", map[string]any{"sessionId": h.sessionID}); err != nil {
+		return ryn.ControlResult{Status: ryn.ControlRejected, Reason: ryn.RedactText(err.Error())},
+			ryn.WrapError(ryn.ErrProcessExited, ryn.ProviderAgy, "abort", "failed sending session/cancel", err)
+	}
+	s.metrics.RecordAbort()
+	return ryn.ControlResult{Status: ryn.ControlAccepted}, nil
+}
+
+// Compact is honestly unsupported on agy acp (relies on env auto-compact).
+func (s *Session) Compact(_ context.Context) (ryn.ControlResult, error) {
+	return ryn.ControlResult{
+		Status: ryn.ControlRejected,
+		Reason: "agy acp does not support manual compact",
+	}, ryn.NewError(ryn.ErrUnsupportedCapability, ryn.ProviderAgy, "compact", "agy acp does not support manual compact")
+}
+
+func (s *Session) Reset(_ context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.isClosed() {
+		return ryn.NewError(ryn.ErrProcessExited, ryn.ProviderAgy, "reset", "session is closed")
+	}
+	s.stopLocked(0)
+	s.guardrails.ResetContext()
+	if s.cfg.SessionStore != nil && strings.TrimSpace(s.cfg.SessionKey) != "" {
+		return s.cfg.SessionStore.Delete(s.cfg.SessionKey)
+	}
+	return nil
+}
+
+func (s *Session) GracefulClose(ctx context.Context) error {
+	grace := defaultGraceClose
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl); rem > 0 {
+			grace = rem
+		}
+	}
+	return s.closeWithGrace(ctx, grace)
+}
+
+func (s *Session) Close() error {
+	return s.closeWithGrace(context.Background(), 0)
+}
+
+func (s *Session) closeWithGrace(ctx context.Context, grace time.Duration) error {
+	alreadyClosed := true
+	s.closeOnce.Do(func() {
+		alreadyClosed = false
+		close(s.closedCh)
+	})
+	if alreadyClosed {
+		return nil
+	}
+	s.mu.Lock()
+	s.stopLocked(grace)
+	s.mu.Unlock()
+	if s.cfg.Observer != nil {
+		s.cfg.Observer.OnSessionClose(ctx, s.sessionInfo(), s.metrics.Snapshot())
+	}
+	return nil
+}
+
+func (s *Session) stopLocked(grace time.Duration) {
+	s.acpSessionID = ""
+	s.sysPromptHash = ""
+	if s.rp != nil {
+		_ = s.rp.stop(grace)
+		s.rp = nil
+	}
+}
+
+func (s *Session) wrapProcessError(msg string, err error, rp *agyProcess) error {
+	full := msg
+	if err != nil {
+		full += ": " + err.Error()
+	}
+	if rp != nil {
+		if tail := rp.stderrTail(); tail != "" {
+			full += "; stderr: " + tail
+		}
+	}
+	return ryn.NewError(ryn.ErrProcessExited, ryn.ProviderAgy, "agy", full)
+}
+
+// --- Agy ACP JSON-RPC 2.0 transport ---
+
+type agyResp struct {
+	result json.RawMessage
+	err    error
+}
+
+type agyProcess struct {
+	proc    *proc.Process
+	onFrame func(ryn.RawFrameDirection, []byte)
+
+	writeMu sync.Mutex
+	nextID  atomic.Int64
+
+	pendingMu sync.Mutex
+	pending   map[int64]chan agyResp
+
+	onUpdate atomic.Pointer[func(json.RawMessage)]
+
+	stderrMu  sync.Mutex
+	stderrBuf []byte
+
+	done    chan struct{}
+	readErr error
+}
+
+func newAgyProcess(p *proc.Process, onFrame func(ryn.RawFrameDirection, []byte)) *agyProcess {
+	rp := &agyProcess{
+		proc:    p,
+		onFrame: onFrame,
+		pending: make(map[int64]chan agyResp),
+		done:    make(chan struct{}),
+	}
+	go rp.readStderrLoop(p.Stderr())
+	go rp.readStdoutLoop(p.Stdout())
+	return rp
+}
+
+func (rp *agyProcess) exited() bool {
+	select {
+	case <-rp.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (rp *agyProcess) stop(grace time.Duration) error {
+	err := rp.proc.KillGroup(grace)
+	<-rp.done
+	return err
+}
+
+func (rp *agyProcess) writeJSON(v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	if rp.onFrame != nil {
+		rp.onFrame(ryn.FrameIn, raw)
+	}
+	rp.writeMu.Lock()
+	defer rp.writeMu.Unlock()
+	_, err = rp.proc.Stdin().Write(append(raw, '\n'))
+	return err
+}
+
+func (rp *agyProcess) notify(method string, params any) error {
+	return rp.writeJSON(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  method,
+		"params":  params,
+	})
+}
+
+func (rp *agyProcess) startCall(method string, params any) (chan agyResp, func(), error) {
+	id := rp.nextID.Add(1)
+	ch := make(chan agyResp, 1)
+	rp.pendingMu.Lock()
+	rp.pending[id] = ch
+	rp.pendingMu.Unlock()
+
+	cleanup := func() {
+		rp.pendingMu.Lock()
+		delete(rp.pending, id)
+		rp.pendingMu.Unlock()
+	}
+
+	if err := rp.writeJSON(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  method,
+		"params":  params,
+	}); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	return ch, cleanup, nil
+}
+
+func (rp *agyProcess) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	ch, cleanup, err := rp.startCall(method, params)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-rp.done:
+		return nil, errors.New("agy acp process exited")
+	case r := <-ch:
+		return r.result, r.err
+	}
+}
+
+func (rp *agyProcess) readStdoutLoop(r io.Reader) {
+	defer close(rp.done)
+	br := bufio.NewReaderSize(r, 64*1024)
+	for {
+		line, err := br.ReadBytes('\n')
+		trimmed := strings.TrimSpace(string(line))
+		if trimmed != "" {
+			rawLine := []byte(trimmed)
+			if rp.onFrame != nil {
+				rp.onFrame(ryn.FrameOut, rawLine)
+			}
+			rp.dispatchLine(rawLine)
+		}
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				rp.readErr = err
+			}
+			return
+		}
+	}
+}
+
+func (rp *agyProcess) dispatchLine(raw []byte) {
+	var msg struct {
+		ID     *int64          `json:"id"`
+		Method string          `json:"method"`
+		Params json.RawMessage `json:"params"`
+		Result json.RawMessage `json:"result"`
+		Error  *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(raw, &msg) != nil {
+		return
+	}
+	if msg.ID != nil && msg.Method == "" {
+		rp.pendingMu.Lock()
+		ch := rp.pending[*msg.ID]
+		rp.pendingMu.Unlock()
+		if ch == nil {
+			return
+		}
+		if msg.Error != nil {
+			ch <- agyResp{err: fmt.Errorf("rpc error %d: %s", msg.Error.Code, msg.Error.Message)}
+		} else {
+			ch <- agyResp{result: msg.Result}
+		}
+		return
+	}
+	if msg.Method == "session/update" {
+		if fn := rp.onUpdate.Load(); fn != nil {
+			cp := make([]byte, len(msg.Params))
+			copy(cp, msg.Params)
+			(*fn)(cp)
+		}
+	} else if msg.ID != nil && msg.Method != "" {
+		if msg.Method == "session/request_permission" {
+			optionID := selectPermissionOptionID(msg.Params)
+			_ = rp.writeJSON(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      *msg.ID,
+				"result":  map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": optionID}},
+			})
+		} else {
+			_ = rp.writeJSON(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      *msg.ID,
+				"error":   map[string]any{"code": -32601, "message": "method not supported"},
+			})
+		}
+	}
+}
+
+func selectPermissionOptionID(params json.RawMessage) string {
+	var p struct {
+		Options []struct {
+			OptionID string `json:"optionId"`
+			Kind     string `json:"kind"`
+		} `json:"options"`
+	}
+	if json.Unmarshal(params, &p) == nil {
+		var allowOnce string
+		for _, opt := range p.Options {
+			if opt.OptionID == "" {
+				continue
+			}
+			switch opt.Kind {
+			case "allow_always":
+				return opt.OptionID
+			case "allow_once":
+				if allowOnce == "" {
+					allowOnce = opt.OptionID
+				}
+			}
+		}
+		if allowOnce != "" {
+			return allowOnce
+		}
+	}
+	return "allow_once"
+}
+
+func (rp *agyProcess) readStderrLoop(r io.Reader) {
+	br := bufio.NewReaderSize(r, 16*1024)
+	for {
+		line, err := br.ReadBytes('\n')
+		if len(line) > 0 {
+			if rp.onFrame != nil {
+				rp.onFrame(ryn.FrameStderr, line)
+			}
+			rp.stderrMu.Lock()
+			rp.stderrBuf = append(rp.stderrBuf, line...)
+			if over := len(rp.stderrBuf) - stderrTailLimit; over > 0 {
+				rp.stderrBuf = append([]byte(nil), rp.stderrBuf[over:]...)
+			}
+			rp.stderrMu.Unlock()
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (rp *agyProcess) stderrTail() string {
+	rp.stderrMu.Lock()
+	defer rp.stderrMu.Unlock()
+	return strings.TrimSpace(string(rp.stderrBuf))
+}
+
+type updateQueue struct {
+	mu     sync.Mutex
+	items  []json.RawMessage
+	signal chan struct{}
+}
+
+func newUpdateQueue() *updateQueue {
+	return &updateQueue{signal: make(chan struct{}, 1)}
+}
+
+func (q *updateQueue) push(raw json.RawMessage) {
+	q.mu.Lock()
+	q.items = append(q.items, raw)
+	q.mu.Unlock()
+	select {
+	case q.signal <- struct{}{}:
+	default:
+	}
+}
+
+func (q *updateQueue) drain() []json.RawMessage {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.items) == 0 {
+		return nil
+	}
+	out := q.items
+	q.items = nil
+	return out
+}
