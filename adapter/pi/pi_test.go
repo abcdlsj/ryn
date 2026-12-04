@@ -101,6 +101,24 @@ func TestHelperPiProcess(t *testing.T) {
 			})
 
 		case "prompt":
+			if mode == "prompt_busy_error" && resumeFile == "" {
+				writeJSON(map[string]any{
+					"type":    "response",
+					"id":      req.ID,
+					"success": false,
+					"error":   "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
+				})
+				continue
+			}
+			if mode == "stuck_abort" && resumeFile == "" && statsTurn > 0 {
+				writeJSON(map[string]any{
+					"type":    "response",
+					"id":      req.ID,
+					"success": false,
+					"error":   "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
+				})
+				continue
+			}
 			writeJSON(map[string]any{"type": "response", "id": req.ID, "success": true, "data": map[string]any{}})
 			switch mode {
 			case "normal":
@@ -148,6 +166,23 @@ func TestHelperPiProcess(t *testing.T) {
 						{"role": "assistant", "stopReason": "aborted"},
 					},
 				})
+
+			case "stuck_abort", "prompt_busy_error":
+				if resumeFile != "" {
+					writeJSON(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": "[resumed]ok:" + req.Message}})
+					writeJSON(map[string]any{"type": "agent_end", "aborted": false})
+				} else {
+					statsTurn++
+					writeJSON(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": "running"}})
+				}
+
+			case "clean_abort_reuse":
+				if req.Message == "hang" {
+					writeJSON(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": "running"}})
+				} else {
+					writeJSON(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": fmt.Sprintf("pid=%d:%s", os.Getpid(), req.Message)}})
+					writeJSON(map[string]any{"type": "agent_end", "aborted": false})
+				}
 			}
 
 		case "steer":
@@ -156,7 +191,9 @@ func TestHelperPiProcess(t *testing.T) {
 
 		case "abort":
 			writeJSON(map[string]any{"type": "response", "id": req.ID, "success": true, "data": map[string]any{}})
-			writeJSON(map[string]any{"type": "agent_end", "aborted": true})
+			if mode != "stuck_abort" {
+				writeJSON(map[string]any{"type": "agent_end", "aborted": true})
+			}
 
 		case "compact":
 			writeJSON(map[string]any{"type": "response", "id": req.ID, "success": true, "data": map[string]any{"compacted": true}})
@@ -486,5 +523,108 @@ func TestPiContextUsageCumulativeDeltaAndAgentEndMessages(t *testing.T) {
 	resA, errA := sessA.RunTurn(context.Background(), ryn.Turn{Prompt: "trigger abort"})
 	if !ryn.IsCode(errA, ryn.ErrAborted) || resA.StopReason != ryn.StopReasonAborted {
 		t.Fatalf("expected assistant message abort, got res=%+v err=%v", resA, errA)
+	}
+}
+
+func TestPiRecyclesSubprocessOnStuckAbortAndPromptError(t *testing.T) {
+	// 1. When ctx cancels and `abort` does not yield `agent_end` within abortEndTimeout,
+	// the stuck subprocess is killed so the next turn resumes cleanly via --session.
+	sessFile1 := filepath.Join(t.TempDir(), "stuck.jsonl")
+	if err := os.WriteFile(sessFile1, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd1, env1 := piHelperCmd(t, "stuck_abort", sessFile1)
+	sess1, err := ryn.Open(context.Background(), ryn.Config{
+		Provider: ryn.ProviderPi,
+		Command:  cmd1,
+		WorkDir:  t.TempDir(),
+		Env:      env1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess1.Close()
+
+	turnCtx, cancel := context.WithCancel(context.Background())
+	_, err = sess1.RunTurn(turnCtx, ryn.Turn{
+		Prompt: "hang",
+		OnEvent: func(e ryn.Event) {
+			if e.Type == ryn.EventTextDelta && e.Text == "running" {
+				cancel()
+			}
+		},
+	})
+	if !ryn.IsCode(err, ryn.ErrAborted) {
+		t.Fatalf("expected ErrAborted on canceled stuck turn, got %v", err)
+	}
+
+	r1, err := sess1.RunTurn(context.Background(), ryn.Turn{Prompt: "recover"})
+	if err != nil || r1.Text != "[resumed]ok:recover" {
+		t.Fatalf("expected next turn to recycle process and resume session, got res=%+v err=%v", r1, err)
+	}
+
+	// 2. When `prompt` RPC itself fails (e.g. "Agent is already processing"),
+	// the subprocess is recycled so the next retry succeeds instead of looping forever.
+	sessFile2 := filepath.Join(t.TempDir(), "busy.jsonl")
+	if err := os.WriteFile(sessFile2, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd2, env2 := piHelperCmd(t, "prompt_busy_error", sessFile2)
+	sess2, err := ryn.Open(context.Background(), ryn.Config{
+		Provider: ryn.ProviderPi,
+		Command:  cmd2,
+		WorkDir:  t.TempDir(),
+		Env:      env2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess2.Close()
+
+	if _, err := sess2.RunTurn(context.Background(), ryn.Turn{Prompt: "first"}); !ryn.IsCode(err, ryn.ErrProtocolError) {
+		t.Fatalf("expected ErrProtocolError on busy prompt, got %v", err)
+	}
+	r2, err := sess2.RunTurn(context.Background(), ryn.Turn{Prompt: "retry"})
+	if err != nil || r2.Text != "[resumed]ok:retry" {
+		t.Fatalf("expected retry after prompt protocol error to recycle and resume, got res=%+v err=%v", r2, err)
+	}
+
+	// 3. When ctx cancels and `abort` promptly yields `agent_end`, the warm process is reused.
+	cmd3, env3 := piHelperCmd(t, "clean_abort_reuse", "")
+	sess3, err := ryn.Open(context.Background(), ryn.Config{
+		Provider: ryn.ProviderPi,
+		Command:  cmd3,
+		WorkDir:  t.TempDir(),
+		Env:      env3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess3.Close()
+
+	before, err := sess3.RunTurn(context.Background(), ryn.Turn{Prompt: "before"})
+	if err != nil {
+		t.Fatalf("before turn failed: %v", err)
+	}
+	turnCtx3, cancel3 := context.WithCancel(context.Background())
+	_, err = sess3.RunTurn(turnCtx3, ryn.Turn{
+		Prompt: "hang",
+		OnEvent: func(e ryn.Event) {
+			if e.Type == ryn.EventTextDelta && e.Text == "running" {
+				cancel3()
+			}
+		},
+	})
+	if !ryn.IsCode(err, ryn.ErrAborted) {
+		t.Fatalf("expected ErrAborted on clean cancel, got %v", err)
+	}
+	after, err := sess3.RunTurn(context.Background(), ryn.Turn{Prompt: "after"})
+	if err != nil {
+		t.Fatalf("after turn failed: %v", err)
+	}
+	pidBefore := strings.SplitN(before.Text, ":", 2)[0]
+	pidAfter := strings.SplitN(after.Text, ":", 2)[0]
+	if pidBefore == "" || pidBefore != pidAfter {
+		t.Fatalf("expected warm pi subprocess to be reused after clean abort, before=%q after=%q", before.Text, after.Text)
 	}
 }

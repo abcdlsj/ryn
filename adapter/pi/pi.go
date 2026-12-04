@@ -30,6 +30,7 @@ const (
 	rpcTimeout          = 30 * time.Second
 	steerTimeout        = 15 * time.Second
 	abortTimeout        = 5 * time.Second
+	abortEndTimeout     = 3 * time.Second
 	compactTimeout      = 60 * time.Second
 	defaultGraceClose   = 2 * time.Second
 	stderrTailLimit     = 2048
@@ -415,6 +416,7 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 	cancelPrompt()
 	if err != nil {
 		if ctx.Err() != nil {
+			s.stopProcessLocked(0)
 			code := ryn.ErrAborted
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				code = ryn.ErrTimeout
@@ -425,6 +427,9 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 			s.stopProcessLocked(0)
 			return nil, s.wrapProcessError("pi exited during prompt", err, rp)
 		}
+		// Recycle the subprocess on prompt RPC errors (e.g. "Agent is already processing")
+		// or RPC timeouts so subsequent retries resume cleanly instead of looping on a stuck process.
+		s.stopProcessLocked(0)
 		return nil, ryn.WrapError(ryn.ErrProtocolError, ryn.ProviderPi, "prompt", "pi prompt failed", err)
 	}
 
@@ -635,8 +640,11 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 		case <-q.signal:
 		case <-ctx.Done():
 			aCtx, cancel := context.WithTimeout(context.Background(), abortTimeout)
-			_, _ = rp.call(aCtx, "abort", nil)
+			_, abortErr := rp.call(aCtx, "abort", nil)
 			cancel()
+			if abortErr != nil || !waitAgentEnd(rp, q, abortEndTimeout) {
+				s.stopProcessLocked(0)
+			}
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				stopReason = ryn.StopReasonTimeout
 				runErr = ryn.WrapError(ryn.ErrTimeout, ryn.ProviderPi, "run_turn", "turn timed out", ctx.Err())
@@ -917,6 +925,27 @@ func (s *Session) stopProcessLocked(grace time.Duration) {
 	if s.rp != nil {
 		_ = s.rp.stop(grace)
 		s.rp = nil
+	}
+}
+
+// waitAgentEnd waits up to timeout for an `agent_end` event after sending `abort`.
+// Returning false signals that the subprocess may still be processing and must be recycled.
+func waitAgentEnd(rp *piProcess, q *eventQueue, timeout time.Duration) bool {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		for _, ev := range q.drain() {
+			if ev.Type == "agent_end" {
+				return true
+			}
+		}
+		select {
+		case <-q.signal:
+		case <-rp.done:
+			return false
+		case <-timer.C:
+			return false
+		}
 	}
 }
 
