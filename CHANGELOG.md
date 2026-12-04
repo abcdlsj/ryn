@@ -2,6 +2,13 @@
 
 All notable changes to `ryn` are documented in this file.
 
+## v0.1.1 - 2026-12-04
+
+Fixes `pi` RPC subprocess recovery when an abort fails or a prompt turn terminates with an error.
+
+### Fixed
+- **Pi RPC subprocess recycling (`adapter/pi`)**: Terminate and recycle a stuck `pi --mode rpc` child process after a failed abort or prompt error so subsequent turns spawn a clean subprocess instead of hanging on a dead/wedged RPC session.
+
 ## v0.1.0 - 2026-12-03
 
 Initial Phase 1 release of `ryn`, a minimal, observable Go SDK and stdio JSON-RPC server for driving local Agent CLIs (`codex`, `claude`, `pi`, `agy`, and generic `acp`) through one unified contract.
