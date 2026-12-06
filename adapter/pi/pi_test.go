@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -59,13 +61,18 @@ func TestHelperPiProcess(t *testing.T) {
 		}
 	}
 
+	var writeMu sync.Mutex
 	writeJSON := func(v any) {
 		b, _ := json.Marshal(v)
+		writeMu.Lock()
 		fmt.Println(string(b))
+		writeMu.Unlock()
 	}
 
 	br := bufio.NewReader(os.Stdin)
 	statsTurn := 0
+	autoRetryDisabled := false
+	var streaming atomic.Bool
 	for {
 		line, err := br.ReadBytes('\n')
 		if err != nil {
@@ -75,12 +82,28 @@ func TestHelperPiProcess(t *testing.T) {
 			ID      string `json:"id"`
 			Type    string `json:"type"`
 			Message string `json:"message"`
+			Enabled *bool  `json:"enabled"`
 		}
 		if json.Unmarshal(line, &req) != nil {
 			continue
 		}
 
 		switch req.Type {
+		case "set_auto_retry":
+			if mode == "legacy_no_set_auto_retry" {
+				writeJSON(map[string]any{
+					"type":    "response",
+					"id":      req.ID,
+					"success": false,
+					"error":   "Unknown command: set_auto_retry",
+				})
+				continue
+			}
+			if req.Enabled != nil && !*req.Enabled {
+				autoRetryDisabled = true
+			}
+			writeJSON(map[string]any{"type": "response", "id": req.ID, "success": true, "data": map[string]any{}})
+
 		case "get_state":
 			resolvedID := "claude-sonnet-4"
 			if mode == "model_mismatch" {
@@ -96,6 +119,7 @@ func TestHelperPiProcess(t *testing.T) {
 				"success": true,
 				"data": map[string]any{
 					"sessionFile": sf,
+					"isStreaming": streaming.Load(),
 					"model":       map[string]any{"provider": "anthropic", "id": resolvedID},
 				},
 			})
@@ -116,6 +140,15 @@ func TestHelperPiProcess(t *testing.T) {
 					"id":      req.ID,
 					"success": false,
 					"error":   "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
+				})
+				continue
+			}
+			if mode == "prompt_handled" {
+				writeJSON(map[string]any{
+					"type":    "response",
+					"id":      req.ID,
+					"success": true,
+					"data":    map[string]any{"disposition": "handled"},
 				})
 				continue
 			}
@@ -183,13 +216,78 @@ func TestHelperPiProcess(t *testing.T) {
 					writeJSON(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": fmt.Sprintf("pid=%d:%s", os.Getpid(), req.Message)}})
 					writeJSON(map[string]any{"type": "agent_end", "aborted": false})
 				}
+
+			case "verify_auto_retry_disabled":
+				writeJSON(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": fmt.Sprintf("disabled=%t", autoRetryDisabled)}})
+				writeJSON(map[string]any{"type": "agent_end", "aborted": false})
+				writeJSON(map[string]any{"type": "agent_settled", "aborted": false})
+
+			case "legacy_no_set_auto_retry":
+				writeJSON(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": "legacy:" + req.Message}})
+				writeJSON(map[string]any{"type": "agent_end", "aborted": false})
+
+			case "will_retry_error":
+				if resumeFile != "" {
+					writeJSON(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": "[resumed]ok:" + req.Message}})
+					writeJSON(map[string]any{"type": "agent_end", "aborted": false, "willRetry": false})
+					writeJSON(map[string]any{"type": "agent_settled", "aborted": false})
+				} else {
+					streaming.Store(true)
+					writeJSON(map[string]any{
+						"type":      "agent_end",
+						"willRetry": true,
+						"messages": []map[string]any{
+							{"role": "user", "content": req.Message},
+							{"role": "assistant", "stopReason": "error", "errorMessage": "Connection error.: other side closed (UND_ERR_SOCKET)"},
+						},
+					})
+				}
+
+			case "delayed_settle":
+				streaming.Store(true)
+				writeJSON(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": fmt.Sprintf("pid=%d:%s", os.Getpid(), req.Message)}})
+				writeJSON(map[string]any{"type": "agent_end", "aborted": false, "willRetry": false})
+				go func() {
+					time.Sleep(50 * time.Millisecond)
+					streaming.Store(false)
+					writeJSON(map[string]any{"type": "agent_settled", "aborted": false})
+				}()
+
+			case "stuck_post_run":
+				if resumeFile != "" {
+					writeJSON(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": "[resumed]ok:" + req.Message}})
+					writeJSON(map[string]any{"type": "agent_end", "aborted": false})
+					writeJSON(map[string]any{"type": "agent_settled", "aborted": false})
+				} else {
+					streaming.Store(true)
+					writeJSON(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": "done-but-unsettled"}})
+					writeJSON(map[string]any{"type": "agent_end", "aborted": false, "willRetry": false})
+				}
 			}
 
 		case "steer":
+			if mode == "prompt_handled" {
+				writeJSON(map[string]any{
+					"type":    "response",
+					"id":      req.ID,
+					"success": true,
+					"data":    map[string]any{"disposition": "handled"},
+				})
+				continue
+			}
 			writeJSON(map[string]any{"type": "response", "id": req.ID, "success": true, "data": map[string]any{}})
 			writeJSON(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": "|steer:" + req.Message}})
 
 		case "abort":
+			if mode == "prompt_handled" {
+				writeJSON(map[string]any{
+					"type":    "response",
+					"id":      req.ID,
+					"success": true,
+					"data":    map[string]any{"disposition": "handled"},
+				})
+				continue
+			}
 			writeJSON(map[string]any{"type": "response", "id": req.ID, "success": true, "data": map[string]any{}})
 			if mode != "stuck_abort" {
 				writeJSON(map[string]any{"type": "agent_end", "aborted": true})
@@ -626,5 +724,130 @@ func TestPiRecyclesSubprocessOnStuckAbortAndPromptError(t *testing.T) {
 	pidAfter := strings.SplitN(after.Text, ":", 2)[0]
 	if pidBefore == "" || pidBefore != pidAfter {
 		t.Fatalf("expected warm pi subprocess to be reused after clean abort, before=%q after=%q", before.Text, after.Text)
+	}
+}
+
+func TestPiAutoRetryDisabledAndPostRunSettleLifecycle(t *testing.T) {
+	// 1. Startup calls set_auto_retry(enabled: false).
+	cmd1, env1 := piHelperCmd(t, "verify_auto_retry_disabled", "")
+	sess1, err := ryn.Open(context.Background(), ryn.Config{
+		Provider: ryn.ProviderPi,
+		Command:  cmd1,
+		WorkDir:  t.TempDir(),
+		Env:      env1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess1.Close()
+	r1, err := sess1.RunTurn(context.Background(), ryn.Turn{Prompt: "check"})
+	if err != nil || r1.Text != "disabled=true" {
+		t.Fatalf("expected set_auto_retry disabled=true, got res=%+v err=%v", r1, err)
+	}
+
+	// 2. Older pi without set_auto_retry still starts and runs cleanly.
+	cmd2, env2 := piHelperCmd(t, "legacy_no_set_auto_retry", "")
+	sess2, err := ryn.Open(context.Background(), ryn.Config{
+		Provider: ryn.ProviderPi,
+		Command:  cmd2,
+		WorkDir:  t.TempDir(),
+		Env:      env2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess2.Close()
+	r2, err := sess2.RunTurn(context.Background(), ryn.Turn{Prompt: "ok"})
+	if err != nil || r2.Text != "legacy:ok" {
+		t.Fatalf("expected legacy pi to succeed, got res=%+v err=%v", r2, err)
+	}
+
+	// 3. agent_end with willRetry=true classifies upstream socket error and recycles the process immediately.
+	sessFile3 := filepath.Join(t.TempDir(), "will-retry.jsonl")
+	if err := os.WriteFile(sessFile3, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd3, env3 := piHelperCmd(t, "will_retry_error", sessFile3)
+	sess3, err := ryn.Open(context.Background(), ryn.Config{
+		Provider: ryn.ProviderPi,
+		Command:  cmd3,
+		WorkDir:  t.TempDir(),
+		Env:      env3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess3.Close()
+	if _, err := sess3.RunTurn(context.Background(), ryn.Turn{Prompt: "fail"}); !ryn.IsCode(err, ryn.ErrAuthOrUpstream) {
+		t.Fatalf("expected ErrAuthOrUpstream on socket error, got %v", err)
+	}
+	r3, err := sess3.RunTurn(context.Background(), ryn.Turn{Prompt: "recover"})
+	if err != nil || r3.Text != "[resumed]ok:recover" {
+		t.Fatalf("expected recycled resumed turn after willRetry=true, got res=%+v err=%v", r3, err)
+	}
+
+	// 4. Delayed agent_settled (e.g. post-run compaction/hooks) waits and reuses the warm process.
+	cmd4, env4 := piHelperCmd(t, "delayed_settle", "")
+	sess4, err := ryn.Open(context.Background(), ryn.Config{
+		Provider: ryn.ProviderPi,
+		Command:  cmd4,
+		WorkDir:  t.TempDir(),
+		Env:      env4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess4.Close()
+	d1, err := sess4.RunTurn(context.Background(), ryn.Turn{Prompt: "one"})
+	if err != nil {
+		t.Fatalf("delayed_settle turn 1 failed: %v", err)
+	}
+	d2, err := sess4.RunTurn(context.Background(), ryn.Turn{Prompt: "two"})
+	if err != nil {
+		t.Fatalf("delayed_settle turn 2 failed: %v", err)
+	}
+	if strings.SplitN(d1.Text, ":", 2)[0] != strings.SplitN(d2.Text, ":", 2)[0] {
+		t.Fatalf("expected warm process reuse after delayed agent_settled, d1=%q d2=%q", d1.Text, d2.Text)
+	}
+
+	// 5. Post-run that remains streaming and never emits agent_settled recycles the process.
+	sessFile5 := filepath.Join(t.TempDir(), "stuck-post-run.jsonl")
+	if err := os.WriteFile(sessFile5, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd5, env5 := piHelperCmd(t, "stuck_post_run", sessFile5)
+	sess5, err := ryn.Open(context.Background(), ryn.Config{
+		Provider: ryn.ProviderPi,
+		Command:  cmd5,
+		WorkDir:  t.TempDir(),
+		Env:      env5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess5.Close()
+	if _, err := sess5.RunTurn(context.Background(), ryn.Turn{Prompt: "first"}); err != nil {
+		t.Fatalf("stuck_post_run turn 1 failed: %v", err)
+	}
+	r5, err := sess5.RunTurn(context.Background(), ryn.Turn{Prompt: "second"})
+	if err != nil || r5.Text != "[resumed]ok:second" {
+		t.Fatalf("expected recycled resumed turn after unsettled post-run, got res=%+v err=%v", r5, err)
+	}
+
+	// 6. prompt with disposition="handled" returns cleanly without hanging for agent_end.
+	cmd6, env6 := piHelperCmd(t, "prompt_handled", "")
+	sess6, err := ryn.Open(context.Background(), ryn.Config{
+		Provider: ryn.ProviderPi,
+		Command:  cmd6,
+		WorkDir:  t.TempDir(),
+		Env:      env6,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess6.Close()
+	r6, err := sess6.RunTurn(context.Background(), ryn.Turn{Prompt: "/noop"})
+	if err != nil || r6.StopReason != ryn.StopReasonEndTurn {
+		t.Fatalf("expected handled prompt to finish cleanly, got res=%+v err=%v", r6, err)
 	}
 }

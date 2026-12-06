@@ -20,6 +20,9 @@ func TestClassifyUpstreamError(t *testing.T) {
 		"429 Too Many Requests: rate limit exceeded",
 		"503 Service Unavailable",
 		"dial tcp 127.0.0.1:443: connect: connection refused",
+		"Connection error.: other side closed (UND_ERR_SOCKET)",
+		"read tcp 10.0.0.1:443: read: ECONNRESET",
+		"fetch failed: socket hang up",
 	}
 	for _, msg := range authCases {
 		if got := adapter.ClassifyUpstreamError(msg); got != ryn.ErrAuthOrUpstream {

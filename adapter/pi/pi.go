@@ -31,6 +31,7 @@ const (
 	steerTimeout        = 15 * time.Second
 	abortTimeout        = 5 * time.Second
 	abortEndTimeout     = 3 * time.Second
+	settleTimeout       = 3 * time.Second
 	compactTimeout      = 60 * time.Second
 	defaultGraceClose   = 2 * time.Second
 	stderrTailLimit     = 2048
@@ -333,6 +334,17 @@ func (s *Session) ensureStartedLocked(ctx context.Context, systemPrompt string) 
 		s.resolvedModel = strings.TrimSpace(st.Model.ID)
 	}
 
+	// Disable pi's internal auto-retry so retry policy stays solely with the ryn caller.
+	// Older pi builds that do not implement set_auto_retry return an RPC error, which is
+	// ignored as long as the subprocess remains alive and ctx is not canceled.
+	retryCtx, cancelRetry := context.WithTimeout(ctx, rpcTimeout)
+	_, retryErr := rp.call(retryCtx, "set_auto_retry", map[string]any{"enabled": false})
+	cancelRetry()
+	if retryErr != nil && (ctx.Err() != nil || rp.exited()) {
+		s.stopProcessLocked(0)
+		return s.wrapProcessError("pi set_auto_retry failed", retryErr, rp)
+	}
+
 	if st.SessionFile != "" {
 		s.sessionFile = st.SessionFile
 	} else if resumeFile != "" {
@@ -412,7 +424,7 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 	defer s.active.Store(nil)
 
 	promptCtx, cancelPrompt := context.WithTimeout(ctx, rpcTimeout)
-	_, err := rp.call(promptCtx, "prompt", map[string]any{"message": promptText})
+	promptData, err := rp.call(promptCtx, "prompt", map[string]any{"message": promptText})
 	cancelPrompt()
 	if err != nil {
 		if ctx.Err() != nil {
@@ -432,6 +444,11 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 		s.stopProcessLocked(0)
 		return nil, ryn.WrapError(ryn.ErrProtocolError, ryn.ProviderPi, "prompt", "pi prompt failed", err)
 	}
+
+	var promptResp struct {
+		Disposition string `json:"disposition"`
+	}
+	_ = json.Unmarshal(promptData, &promptResp)
 
 	s.guardrails.ResetTurn()
 	s.metrics.StartTurn(turnID, startTime)
@@ -453,8 +470,15 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 		budgetMsg     string
 		aborted       bool
 		agentErrMsg   string
+		willRetry     bool
+		settled       bool
 		done          bool
 	)
+
+	if promptResp.Disposition == "handled" {
+		settled = true
+		done = true
+	}
 
 	emit := func(ev ryn.Event) {
 		ev.Seq = s.nextSeq()
@@ -590,9 +614,10 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 
 		case "agent_end":
 			var m struct {
-				Aborted  bool   `json:"aborted"`
-				Error    string `json:"error"`
-				Messages []struct {
+				Aborted   bool   `json:"aborted"`
+				Error     string `json:"error"`
+				WillRetry bool   `json:"willRetry"`
+				Messages  []struct {
 					Role         string `json:"role"`
 					StopReason   string `json:"stopReason"`
 					ErrorMessage string `json:"errorMessage"`
@@ -601,6 +626,7 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 			_ = json.Unmarshal(pe.Raw, &m)
 			aborted = m.Aborted
 			agentErrMsg = m.Error
+			willRetry = m.WillRetry
 			for i := len(m.Messages) - 1; i >= 0; i-- {
 				msg := m.Messages[i]
 				if msg.Role != "assistant" {
@@ -620,6 +646,16 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 				break
 			}
 			done = true
+
+		case "agent_settled":
+			var m struct {
+				Aborted bool `json:"aborted"`
+			}
+			if json.Unmarshal(pe.Raw, &m) == nil && m.Aborted {
+				aborted = true
+			}
+			settled = true
+			done = true
 		}
 	}
 
@@ -628,9 +664,14 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 
 	for !done {
 		if evs := q.drain(); len(evs) > 0 {
-			for _, ev := range evs {
+			for idx, ev := range evs {
 				handleEvent(ev)
 				if done {
+					for _, rem := range evs[idx+1:] {
+						if rem.Type == "agent_settled" {
+							settled = true
+						}
+					}
 					break
 				}
 			}
@@ -642,7 +683,7 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 			aCtx, cancel := context.WithTimeout(context.Background(), abortTimeout)
 			_, abortErr := rp.call(aCtx, "abort", nil)
 			cancel()
-			if abortErr != nil || !waitAgentEnd(rp, q, abortEndTimeout) {
+			if abortErr != nil || !waitTurnIdle(rp, q, abortEndTimeout) {
 				s.stopProcessLocked(0)
 			}
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -658,6 +699,15 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 			stopReason = ryn.StopReasonError
 			runErr = s.wrapProcessError("pi process exited during turn", rp.readErr, rp)
 			done = true
+		}
+	}
+
+	// Ensure pi has finished post-run lifecycle (auto-retry / auto-compaction / settle)
+	// before keeping the warm subprocess for the next turn; otherwise recycle it so
+	// subsequent turns never collide with "Agent is already processing".
+	if !rp.exited() && runErr == nil {
+		if willRetry || (!settled && !waitProcessIdle(rp, q, settleTimeout)) {
+			s.stopProcessLocked(0)
 		}
 	}
 
@@ -928,14 +978,87 @@ func (s *Session) stopProcessLocked(grace time.Duration) {
 	}
 }
 
-// waitAgentEnd waits up to timeout for an `agent_end` event after sending `abort`.
+// waitTurnIdle waits up to timeout after `abort` for the pi run to finish and settle.
 // Returning false signals that the subprocess may still be processing and must be recycled.
-func waitAgentEnd(rp *piProcess, q *eventQueue, timeout time.Duration) bool {
+func waitTurnIdle(rp *piProcess, q *eventQueue, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	for {
+		evs := q.drain()
+		for idx, ev := range evs {
+			switch ev.Type {
+			case "agent_settled":
+				return true
+			case "agent_end":
+				var m struct {
+					WillRetry bool `json:"willRetry"`
+				}
+				if json.Unmarshal(ev.Raw, &m) == nil && m.WillRetry {
+					return false
+				}
+				for _, rem := range evs[idx+1:] {
+					if rem.Type == "agent_settled" {
+						return true
+					}
+				}
+				remTimeout := time.Until(deadline)
+				if remTimeout <= 0 {
+					return false
+				}
+				return waitProcessIdle(rp, q, remTimeout)
+			}
+		}
+		select {
+		case <-q.signal:
+		case <-rp.done:
+			return false
+		case <-timer.C:
+			return false
+		}
+	}
+}
+
+// waitProcessIdle verifies that pi is no longer running a post-run loop (auto-retry,
+// auto-compaction, or settle hooks) before returning the warm subprocess to idle.
+// It supports both modern pi (`agent_settled` + `get_state.isStreaming`) and older
+// pi builds that only emit `agent_end` (where `get_state` immediately reports idle).
+func waitProcessIdle(rp *piProcess, q *eventQueue, timeout time.Duration) bool {
+	if rp.exited() {
+		return false
+	}
+	for _, ev := range q.drain() {
+		if ev.Type == "agent_settled" {
+			return true
+		}
+	}
+	deadline := time.Now().Add(timeout)
+	stateCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	raw, err := rp.call(stateCtx, "get_state", nil)
+	cancel()
+	if err != nil {
+		return false
+	}
+	var st struct {
+		IsStreaming  bool `json:"isStreaming"`
+		IsCompacting bool `json:"isCompacting"`
+	}
+	if json.Unmarshal(raw, &st) != nil {
+		return false
+	}
+	if !st.IsStreaming && !st.IsCompacting {
+		return true
+	}
+
+	rem := time.Until(deadline)
+	if rem <= 0 {
+		return false
+	}
+	timer := time.NewTimer(rem)
+	defer timer.Stop()
+	for {
 		for _, ev := range q.drain() {
-			if ev.Type == "agent_end" {
+			if ev.Type == "agent_settled" {
 				return true
 			}
 		}
