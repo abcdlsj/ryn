@@ -2,6 +2,16 @@
 
 All notable changes to `ryn` are documented in this file.
 
+## v0.1.2 - 2026-12-07
+
+Adds explicit per-session MCP servers, skill directory wiring, and host skill discovery with isolated provider configs, and aligns `pi` RPC settle lifecycles with improved socket error classification.
+
+### Added
+- **Explicit MCP servers & skill directories**: Added `MCPServers`, `SkillDirs`, and `DiscoverSkills` APIs with isolated provider wiring so callers can inject curated MCP servers and skill roots per session without leaking host configs.
+
+### Fixed
+- **Pi RPC settle lifecycle & socket errors (`adapter/pi`)**: Aligned `pi` RPC turn settle lifecycles and improved socket error classification for cleaner failure recovery.
+
 ## v0.1.1 - 2026-12-04
 
 Fixes `pi` RPC subprocess recovery when an abort fails or a prompt turn terminates with an error.
