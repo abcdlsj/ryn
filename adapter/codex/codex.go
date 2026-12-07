@@ -50,6 +50,8 @@ func Capabilities() ryn.Capabilities {
 		ModelStrictCheck: true,
 		Effort:           true,
 		Isolation:        true,
+		MCPTransports:    []ryn.MCPTransport{ryn.MCPTransportStdio, ryn.MCPTransportHTTP},
+		Skills:           true,
 	}
 }
 
@@ -67,7 +69,10 @@ func (f *Factory) Probe(ctx context.Context, commandPrefix ...string) ryn.ProbeR
 }
 
 func (f *Factory) Open(ctx context.Context, cfg ryn.Config) (ryn.Session, error) {
-	prep, err := isolation.Prepare(ryn.ProviderCodex, cfg.Isolation)
+	prep, err := isolation.Prepare(ryn.ProviderCodex, cfg.Isolation, isolation.Options{
+		MCPServers: cfg.MCPServers,
+		SkillDirs:  cfg.SkillDirs,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -318,7 +323,47 @@ func (s *Session) threadParams(systemPrompt string) map[string]any {
 	if strings.TrimSpace(s.cfg.Effort) != "" {
 		params["effort"] = s.cfg.Effort
 	}
+	if mcpCfg := buildCodexMCPServers(s.cfg.MCPServers); len(mcpCfg) > 0 {
+		params["config"] = map[string]any{
+			"mcp_servers": mcpCfg,
+		}
+	}
 	return params
+}
+
+func buildCodexMCPServers(servers []ryn.MCPServer) map[string]any {
+	enabled := ryn.EnabledMCPServers(servers)
+	if len(enabled) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(enabled))
+	for _, srv := range enabled {
+		name := strings.TrimSpace(srv.Name)
+		if name == "" {
+			continue
+		}
+		entry := make(map[string]any)
+		switch srv.EffectiveTransport() {
+		case ryn.MCPTransportHTTP:
+			entry["url"] = strings.TrimSpace(srv.URL)
+			if len(srv.Headers) > 0 {
+				entry["http_headers"] = srv.Headers
+			}
+		default:
+			entry["command"] = strings.TrimSpace(srv.Command)
+			if len(srv.Args) > 0 {
+				entry["args"] = srv.Args
+			}
+			if len(srv.Env) > 0 {
+				entry["env"] = srv.Env
+			}
+			if strings.TrimSpace(srv.Cwd) != "" {
+				entry["cwd"] = strings.TrimSpace(srv.Cwd)
+			}
+		}
+		out[name] = entry
+	}
+	return out
 }
 
 func (s *Session) checkModelStrict(reportedModel string) error {

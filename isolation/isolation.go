@@ -48,6 +48,10 @@ type Options struct {
 	PiPackages []string
 	// ContextWindow optionally writes context window overrides for codex (config.toml) and pi (models.json).
 	ContextWindow int
+	// MCPServers optionally writes an explicit allowlist of MCP servers into the isolated runtime directory.
+	MCPServers []ryn.MCPServer
+	// SkillDirs optionally symlinks explicit skill directories into the isolated runtime directory.
+	SkillDirs []string
 }
 
 // Prepare computes and materializes host isolation for provider according to cfg.
@@ -98,7 +102,7 @@ func Prepare(provider ryn.Provider, cfg ryn.IsolationConfig, opts ...Options) (*
 	case ryn.ProviderPi:
 		return preparePi(stateDir, opt)
 	case ryn.ProviderClaude:
-		return prepareClaude(stateDir)
+		return prepareClaude(stateDir, opt)
 	case ryn.ProviderCodex:
 		return prepareCodex(stateDir, opt)
 	case ryn.ProviderAgy:
@@ -148,6 +152,25 @@ func preparePi(stateDir string, opt Options) (*PreparedIsolation, error) {
 		}
 	}
 
+	if err := syncSkillSymlinks(filepath.Join(stateDir, "skills"), opt.SkillDirs); err != nil {
+		return nil, ryn.WrapError(ryn.ErrInvalidConfig, ryn.ProviderPi, "isolation", "sync pi skills", err)
+	}
+	if err := writeStandardMCPConfig(filepath.Join(stateDir, "mcp.json"), opt.MCPServers); err != nil {
+		return nil, ryn.WrapError(ryn.ErrInvalidConfig, ryn.ProviderPi, "isolation", "write pi mcp.json", err)
+	}
+
+	extraArgs := []string{
+		"--no-prompt-templates",
+		"--no-themes",
+		"--no-context-files",
+	}
+	if len(opt.SkillDirs) == 0 {
+		extraArgs = append(extraArgs, "--no-skills")
+	}
+	if len(ryn.EnabledMCPServers(opt.MCPServers)) == 0 {
+		extraArgs = append(extraArgs, "--no-mcp")
+	}
+
 	return &PreparedIsolation{
 		Provider: ryn.ProviderPi,
 		Mode:     ryn.IsolationIsolated,
@@ -155,13 +178,7 @@ func preparePi(stateDir string, opt Options) (*PreparedIsolation, error) {
 		Env: map[string]string{
 			"PI_CODING_AGENT_DIR": stateDir,
 		},
-		ExtraArgs: []string{
-			"--no-skills",
-			"--no-prompt-templates",
-			"--no-themes",
-			"--no-context-files",
-			"--no-mcp",
-		},
+		ExtraArgs: extraArgs,
 	}, nil
 }
 
@@ -295,8 +312,29 @@ func syncPiModels(hostDir, stateDir string, contextWindow int) error {
 	return writeFileAtomic(dst, append(out, '\n'), 0o600)
 }
 
-func prepareClaude(stateDir string) (*PreparedIsolation, error) {
-	// Keep CLAUDE_CONFIG_DIR clean of host hooks, skills, plugins, and CLAUDE.md.
+func prepareClaude(stateDir string, opt Options) (*PreparedIsolation, error) {
+	// Keep CLAUDE_CONFIG_DIR clean of host hooks, plugins, and CLAUDE.md.
+	if err := syncSkillSymlinks(filepath.Join(stateDir, "skills"), opt.SkillDirs); err != nil {
+		return nil, ryn.WrapError(ryn.ErrInvalidConfig, ryn.ProviderClaude, "isolation", "sync claude skills", err)
+	}
+	mcpPath := filepath.Join(stateDir, "mcp-config.json")
+	if err := writeStandardMCPConfig(mcpPath, opt.MCPServers); err != nil {
+		return nil, ryn.WrapError(ryn.ErrInvalidConfig, ryn.ProviderClaude, "isolation", "write claude mcp-config.json", err)
+	}
+
+	settingSources := ""
+	if len(opt.SkillDirs) > 0 {
+		// stateDir is isolated and only contains our allowlisted skills/, no host settings/hooks/CLAUDE.md.
+		settingSources = "user"
+	}
+	extraArgs := []string{
+		"--setting-sources", settingSources,
+		"--strict-mcp-config",
+	}
+	if len(ryn.EnabledMCPServers(opt.MCPServers)) > 0 {
+		extraArgs = append(extraArgs, "--mcp-config", mcpPath)
+	}
+
 	return &PreparedIsolation{
 		Provider: ryn.ProviderClaude,
 		Mode:     ryn.IsolationIsolated,
@@ -306,10 +344,7 @@ func prepareClaude(stateDir string) (*PreparedIsolation, error) {
 			"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
 			"CLAUDE_CODE_DISABLE_CLAUDE_MDS":  "1",
 		},
-		ExtraArgs: []string{
-			"--setting-sources", "",
-			"--strict-mcp-config",
-		},
+		ExtraArgs: extraArgs,
 		StripEnvKeys: []string{
 			"CLAUDECODE",
 			"CLAUDE_CODE_ENTRYPOINT",
@@ -336,6 +371,10 @@ func prepareCodex(stateDir string, opt Options) (*PreparedIsolation, error) {
 		if err := syncCodexConfig("", filepath.Join(stateDir, "config.toml"), opt.ContextWindow); err != nil {
 			return nil, ryn.WrapError(ryn.ErrInvalidConfig, ryn.ProviderCodex, "isolation", "write codex config.toml", err)
 		}
+	}
+
+	if err := syncSkillSymlinks(filepath.Join(stateDir, "skills"), opt.SkillDirs); err != nil {
+		return nil, ryn.WrapError(ryn.ErrInvalidConfig, ryn.ProviderCodex, "isolation", "sync codex skills", err)
 	}
 
 	return &PreparedIsolation{
@@ -399,6 +438,13 @@ func prepareAgy(stateDir string, opt Options) (*PreparedIsolation, error) {
 		); err != nil {
 			return nil, ryn.WrapError(ryn.ErrInvalidConfig, ryn.ProviderAgy, "isolation", "filter agy settings.json", err)
 		}
+	}
+
+	if err := syncSkillSymlinks(filepath.Join(stateDir, "config", "skills"), opt.SkillDirs); err != nil {
+		return nil, ryn.WrapError(ryn.ErrInvalidConfig, ryn.ProviderAgy, "isolation", "sync agy skills", err)
+	}
+	if err := writeStandardMCPConfig(filepath.Join(stateDir, "config", "mcp_config.json"), opt.MCPServers); err != nil {
+		return nil, ryn.WrapError(ryn.ErrInvalidConfig, ryn.ProviderAgy, "isolation", "write agy mcp_config.json", err)
 	}
 
 	return &PreparedIsolation{

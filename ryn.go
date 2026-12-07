@@ -31,6 +31,8 @@ type Config struct {
 	SessionStore SessionStore     // Default: in-memory; optional file store + fingerprint.
 	SessionKey   string           // Optional key in SessionStore for cross-process resume.
 	Guardrails   GuardrailsConfig // Optional: MaxToolCallsPerTurn, ContextUsageWarnRatio, etc.
+	MCPServers   []MCPServer      // Optional explicit MCP server allowlist.
+	SkillDirs    []string         // Optional explicit skill file/directory allowlist.
 
 	// Opt-in Observability.
 	Observer     Observer       // Optional hook for OTel / Prometheus / slog.
@@ -150,6 +152,34 @@ func ValidateConfig(cfg Config) error {
 	if err := cfg.Guardrails.Validate(cfg.Provider); err != nil {
 		return err
 	}
+	seenMCP := make(map[string]struct{}, len(cfg.MCPServers))
+	for _, srv := range EnabledMCPServers(cfg.MCPServers) {
+		name := strings.TrimSpace(srv.Name)
+		if name == "" {
+			return NewError(ErrInvalidConfig, cfg.Provider, "open", "mcp_servers entry name is required")
+		}
+		if _, dup := seenMCP[name]; dup {
+			return NewError(ErrInvalidConfig, cfg.Provider, "open", fmt.Sprintf("duplicate mcp_servers entry %q", name))
+		}
+		seenMCP[name] = struct{}{}
+		switch srv.EffectiveTransport() {
+		case MCPTransportStdio:
+			if strings.TrimSpace(srv.Command) == "" {
+				return NewError(ErrInvalidConfig, cfg.Provider, "open", fmt.Sprintf("mcp server %q (stdio) requires command", name))
+			}
+		case MCPTransportHTTP:
+			if strings.TrimSpace(srv.URL) == "" {
+				return NewError(ErrInvalidConfig, cfg.Provider, "open", fmt.Sprintf("mcp server %q (http) requires url", name))
+			}
+		default:
+			return NewError(ErrInvalidConfig, cfg.Provider, "open", fmt.Sprintf("mcp server %q has invalid transport %q", name, srv.Transport))
+		}
+	}
+	for _, rawDir := range cfg.SkillDirs {
+		if strings.TrimSpace(rawDir) == "" {
+			return NewError(ErrInvalidConfig, cfg.Provider, "open", "skill_dirs entry must not be empty")
+		}
+	}
 	return nil
 }
 
@@ -164,6 +194,15 @@ func ValidateCapabilities(cfg Config, caps Capabilities) error {
 	}
 	if strings.TrimSpace(cfg.SessionKey) != "" && !caps.Resume {
 		return NewError(ErrUnsupportedCapability, cfg.Provider, "open", "provider does not support cross-process session resume")
+	}
+	for _, srv := range EnabledMCPServers(cfg.MCPServers) {
+		t := srv.EffectiveTransport()
+		if !caps.SupportsMCPTransport(t) {
+			return NewError(ErrUnsupportedCapability, cfg.Provider, "open", fmt.Sprintf("provider does not support MCP transport %q", t))
+		}
+	}
+	if len(cfg.SkillDirs) > 0 && !caps.Skills {
+		return NewError(ErrUnsupportedCapability, cfg.Provider, "open", "provider does not support explicit skill directories")
 	}
 	return nil
 }

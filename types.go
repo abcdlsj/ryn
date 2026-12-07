@@ -38,6 +38,65 @@ const (
 	SystemPromptInlineFirstTurn SystemPromptMode = "inline_first_turn"
 )
 
+// MCPTransport identifies the transport used to connect to an MCP server.
+type MCPTransport string
+
+const (
+	MCPTransportStdio MCPTransport = "stdio"
+	MCPTransportHTTP  MCPTransport = "http"
+)
+
+// MCPServer declares an MCP server to expose to an Agent session.
+type MCPServer struct {
+	Name      string            `json:"name"`
+	Transport MCPTransport      `json:"transport,omitempty"`
+	Command   string            `json:"command,omitempty"`
+	Args      []string          `json:"args,omitempty"`
+	Env       map[string]string `json:"env,omitempty"`
+	Cwd       string            `json:"cwd,omitempty"`
+	URL       string            `json:"url,omitempty"`
+	Headers   map[string]string `json:"headers,omitempty"`
+	Enabled   *bool             `json:"enabled,omitempty"`
+}
+
+// IsEnabled reports whether this MCP server is enabled (nil defaults to true).
+func (s MCPServer) IsEnabled() bool {
+	return s.Enabled == nil || *s.Enabled
+}
+
+// EffectiveTransport returns the explicit transport or infers it from Command/URL.
+func (s MCPServer) EffectiveTransport() MCPTransport {
+	if s.Transport != "" {
+		return s.Transport
+	}
+	if s.URL != "" && s.Command == "" {
+		return MCPTransportHTTP
+	}
+	return MCPTransportStdio
+}
+
+// EnabledMCPServers filters servers to only enabled entries.
+func EnabledMCPServers(servers []MCPServer) []MCPServer {
+	if len(servers) == 0 {
+		return nil
+	}
+	var out []MCPServer
+	for _, s := range servers {
+		if s.IsEnabled() {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// SkillInfo describes a discovered SKILL.md skill entry.
+type SkillInfo struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Path        string `json:"path"`
+	Source      string `json:"source,omitempty"`
+}
+
 // Capabilities declares the exact features supported by an adapter.
 // Callers can inspect Capabilities before opening a session, and Open enforces
 // refuse-on-open validation against these declarations.
@@ -51,6 +110,18 @@ type Capabilities struct {
 	ModelStrictCheck bool             `json:"model_strict_check"`
 	Effort           bool             `json:"effort"`
 	Isolation        bool             `json:"isolation"`
+	MCPTransports    []MCPTransport   `json:"mcp_transports,omitempty"`
+	Skills           bool             `json:"skills"`
+}
+
+// SupportsMCPTransport reports whether c declares support for transport t.
+func (c Capabilities) SupportsMCPTransport(t MCPTransport) bool {
+	for _, supported := range c.MCPTransports {
+		if supported == t {
+			return true
+		}
+	}
+	return false
 }
 
 // IsolationMode controls whether a session inherits host CLI configuration or

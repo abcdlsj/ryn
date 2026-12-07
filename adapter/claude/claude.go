@@ -52,6 +52,8 @@ func Capabilities() ryn.Capabilities {
 		ModelStrictCheck: false,
 		Effort:           true,
 		Isolation:        true,
+		MCPTransports:    []ryn.MCPTransport{ryn.MCPTransportStdio, ryn.MCPTransportHTTP},
+		Skills:           true,
 	}
 }
 
@@ -69,7 +71,10 @@ func (f *Factory) Probe(ctx context.Context, commandPrefix ...string) ryn.ProbeR
 }
 
 func (f *Factory) Open(ctx context.Context, cfg ryn.Config) (ryn.Session, error) {
-	prep, err := isolation.Prepare(ryn.ProviderClaude, cfg.Isolation)
+	prep, err := isolation.Prepare(ryn.ProviderClaude, cfg.Isolation, isolation.Options{
+		MCPServers: cfg.MCPServers,
+		SkillDirs:  cfg.SkillDirs,
+	})
 	if err != nil {
 		return nil, err
 	}
