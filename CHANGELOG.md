@@ -2,6 +2,14 @@
 
 All notable changes to `ryn` are documented in this file.
 
+## v0.1.3 - 2026-12-11
+
+Surfaces `agy acp` synthetic executor errors as structured turn failures instead of silent `end_turn` completions, and expands upstream network error classification for Go `net/http` TLS/EOF/DNS failures.
+
+### Fixed
+- **Agy ACP executor error detection (`adapter/agy`)**: Detect terminal `⚠ agent executor error:` and `⚠ failed to construct executor:` chunks emitted before `stopReason: "end_turn"` (as well as unexpected non-`end_turn` stop reasons) and surface them as `StopReasonError` with `EventError` while avoiding false positives when normal output continues.
+- **Upstream network error classification (`adapter`)**: Classify Go `net/http` TLS handshake timeouts, I/O timeouts, DNS lookup failures, broken pipe, and `: EOF` request errors as `ErrAuthOrUpstream`.
+
 ## v0.1.2 - 2026-12-07
 
 Adds explicit per-session MCP servers, skill directory wiring, and host skill discovery with isolated provider configs, and aligns `pi` RPC settle lifecycles with improved socket error classification.
