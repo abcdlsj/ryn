@@ -2,6 +2,17 @@
 
 All notable changes to `ryn` are documented in this file.
 
+## v0.2.0 - 2026-12-12
+
+Adds a reusable, pure-Go-stdlib `acp` package (`github.com/abcdlsj/ryn/acp`) providing low-level Agent Client Protocol (ACP v1) JSON-RPC 2.0 transport, protocol types, login-shell sentinel process launching, and an optional detachable Unix-socket process holder for daemon-restart survival.
+
+### Added
+- **Reusable ACP v1 client & transport package (`acp`)**:
+  - `Conn` / `Request` / `Handler` / `NewResumedConn`: concurrency-safe JSON-RPC 2.0 newline-delimited stdio wire framing, request/response correlation, inbound permission/tool request handling, and auth-required error helpers (`IsAuthRequired`).
+  - Standard ACP v1 protocol types (`Initialize*`, `NewSession*`, `LoadSession*`, `ResumeSession*`, `Prompt*`, `SessionUpdate`, `ToolCallUpdate`, `Permission*`, `ConfigOption`, `ModeState`, `Terminal*`).
+  - `Process` / `Start` / `LookPathInShell`: direct and login-shell sentinel subprocess launching (isolating JSON-RPC stdout/stdin from shell startup noise via sentinel markers and fd-3 redirection).
+  - `Hold` / `StartHold` / `SpawnHold` / `ServeHold` / `Attach`: optional detachable Unix-socket process holder so long-lived daemons can restart without terminating running ACP agent subprocesses.
+
 ## v0.1.3 - 2026-12-11
 
 Surfaces `agy acp` synthetic executor errors as structured turn failures instead of silent `end_turn` completions, and expands upstream network error classification for Go `net/http` TLS/EOF/DNS failures.
