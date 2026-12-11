@@ -23,6 +23,9 @@ func TestClassifyUpstreamError(t *testing.T) {
 		"Connection error.: other side closed (UND_ERR_SOCKET)",
 		"read tcp 10.0.0.1:443: read: ECONNRESET",
 		"fetch failed: socket hang up",
+		`agent executor error: generating and executing: request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": net/http: TLS handshake timeout`,
+		`agent executor error: generating and executing: request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF`,
+		"dial tcp: lookup daily-cloudcode-pa.googleapis.com: no such host",
 	}
 	for _, msg := range authCases {
 		if got := adapter.ClassifyUpstreamError(msg); got != ryn.ErrAuthOrUpstream {

@@ -552,6 +552,7 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 		toolNames     = make(map[string]string)
 		budgetTripped bool
 		budgetMsg     string
+		executorErr   string
 	)
 
 	emit := func(ev ryn.Event) {
@@ -633,15 +634,22 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 		switch u.Update.SessionUpdate {
 		case "agent_message_chunk":
 			if u.Update.Content != nil && u.Update.Content.Text != "" {
+				if msg := extractAgyExecutorError(u.Update.Content.Text); msg != "" {
+					executorErr = msg
+				} else {
+					executorErr = ""
+				}
 				textBuf.WriteString(u.Update.Content.Text)
 				emit(ryn.Event{Type: ryn.EventTextDelta, Text: u.Update.Content.Text})
 			}
 		case "agent_thought_chunk":
 			if u.Update.Content != nil && u.Update.Content.Text != "" {
+				executorErr = ""
 				reasoningBuf.WriteString(u.Update.Content.Text)
 				emit(ryn.Event{Type: ryn.EventReasoningDelta, Text: u.Update.Content.Text})
 			}
 		case "tool_call":
+			executorErr = ""
 			if sig := s.guardrails.OnToolCall(); sig != nil && sig.Abort && !budgetTripped {
 				budgetTripped = true
 				budgetMsg = sig.Message
@@ -765,6 +773,20 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 				if out.StopReason == "cancelled" {
 					stopReason = ryn.StopReasonAborted
 					runErr = ryn.NewError(ryn.ErrAborted, ryn.ProviderAgy, "run_turn", "agy turn cancelled")
+				} else if out.StopReason != "" && out.StopReason != "end_turn" && out.StopReason != "max_tokens" {
+					stopReason = ryn.StopReasonError
+					errMsg := fmt.Sprintf("agy turn ended with stopReason %q", out.StopReason)
+					if executorErr != "" {
+						errMsg = executorErr
+					}
+					errCode := adapter.ClassifyUpstreamError(errMsg)
+					runErr = ryn.NewError(errCode, ryn.ProviderAgy, "session/prompt", errMsg)
+					emit(ryn.Event{Type: ryn.EventError, ErrorCode: errCode, Message: ryn.RedactText(errMsg)})
+				} else if executorErr != "" {
+					stopReason = ryn.StopReasonError
+					errCode := adapter.ClassifyUpstreamError(executorErr)
+					runErr = ryn.NewError(errCode, ryn.ProviderAgy, "session/prompt", executorErr)
+					emit(ryn.Event{Type: ryn.EventError, ErrorCode: errCode, Message: ryn.RedactText(executorErr)})
 				} else {
 					stopReason = ryn.StopReasonEndTurn
 				}
@@ -1251,4 +1273,19 @@ func (q *updateQueue) drain() []json.RawMessage {
 	out := q.items
 	q.items = nil
 	return out
+}
+
+// extractAgyExecutorError detects agy ACP's synthetic executor error chunks
+// (emitted as agent_message_chunk followed by stopReason="end_turn" rather than
+// a JSON-RPC error response).
+func extractAgyExecutorError(chunk string) string {
+	trimmed := strings.TrimSpace(chunk)
+	const (
+		prefixExec      = "⚠ agent executor error:"
+		prefixConstruct = "⚠ failed to construct executor:"
+	)
+	if strings.HasPrefix(trimmed, prefixExec) || strings.HasPrefix(trimmed, prefixConstruct) {
+		return strings.TrimSpace(strings.TrimPrefix(trimmed, "⚠"))
+	}
+	return ""
 }

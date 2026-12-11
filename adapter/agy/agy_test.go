@@ -229,6 +229,34 @@ func TestHelperAgyServer(t *testing.T) {
 					"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "perm:" + permResp.Result.Outcome.OptionID}},
 				}})
 				writeJSON(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
+
+			case "executor_error":
+				writeJSON(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+					"sessionId": sessID,
+					"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "\n⚠ agent executor error: generating and executing: request failed: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse\": net/http: TLS handshake timeout\n"}},
+				}})
+				writeJSON(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
+
+			case "construct_error":
+				writeJSON(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+					"sessionId": sessID,
+					"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\n"}},
+				}})
+				writeJSON(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
+
+			case "stop_reason_error":
+				writeJSON(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "error"}})
+
+			case "executor_error_recovered":
+				writeJSON(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+					"sessionId": sessID,
+					"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "\n⚠ agent executor error: quoted example\n"}},
+				}})
+				writeJSON(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+					"sessionId": sessID,
+					"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "Model continued normally."}},
+				}})
+				writeJSON(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
 			}
 
 		case "session/cancel":
@@ -457,5 +485,75 @@ func TestAgyBudgetAndProbe(t *testing.T) {
 	}
 	if got := agy.ModelHardRecycleDefault("claude-sonnet"); got != agy.DefaultHardRecycleBalanced {
 		t.Fatalf("sonnet hard-recycle = %d, want %d", got, agy.DefaultHardRecycleBalanced)
+	}
+}
+
+func TestAgyExecutorErrorSurfacesAsTurnError(t *testing.T) {
+	// 1. Upstream network/TLS failure emitted by agy as "⚠ agent executor error:" with stopReason="end_turn".
+	cmd1, env1 := agyHelperCmd(t, "executor_error")
+	sess1, err := ryn.Open(context.Background(), ryn.Config{
+		Provider: ryn.ProviderAgy,
+		Command:  cmd1,
+		WorkDir:  t.TempDir(),
+		Env:      env1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess1.Close()
+	res1, err1 := sess1.RunTurn(context.Background(), ryn.Turn{Prompt: "work"})
+	if !ryn.IsCode(err1, ryn.ErrAuthOrUpstream) || res1 == nil || res1.StopReason != ryn.StopReasonError {
+		t.Fatalf("expected ErrAuthOrUpstream + StopReasonError, got res=%+v err=%v", res1, err1)
+	}
+
+	// 2. Executor construction failure emitted as "⚠ failed to construct executor:".
+	cmd2, env2 := agyHelperCmd(t, "construct_error")
+	sess2, err := ryn.Open(context.Background(), ryn.Config{
+		Provider: ryn.ProviderAgy,
+		Command:  cmd2,
+		WorkDir:  t.TempDir(),
+		Env:      env2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess2.Close()
+	res2, err2 := sess2.RunTurn(context.Background(), ryn.Turn{Prompt: "work"})
+	if !ryn.IsCode(err2, ryn.ErrProtocolError) || res2 == nil || res2.StopReason != ryn.StopReasonError {
+		t.Fatalf("expected ErrProtocolError + StopReasonError, got res=%+v err=%v", res2, err2)
+	}
+
+	// 3. Explicit non-end_turn stopReason ("error").
+	cmd3, env3 := agyHelperCmd(t, "stop_reason_error")
+	sess3, err := ryn.Open(context.Background(), ryn.Config{
+		Provider: ryn.ProviderAgy,
+		Command:  cmd3,
+		WorkDir:  t.TempDir(),
+		Env:      env3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess3.Close()
+	res3, err3 := sess3.RunTurn(context.Background(), ryn.Turn{Prompt: "work"})
+	if !ryn.IsCode(err3, ryn.ErrProtocolError) || res3 == nil || res3.StopReason != ryn.StopReasonError {
+		t.Fatalf("expected ErrProtocolError + StopReasonError, got res=%+v err=%v", res3, err3)
+	}
+
+	// 4. Subsequent normal model text clears any earlier matching text (no false positive).
+	cmd4, env4 := agyHelperCmd(t, "executor_error_recovered")
+	sess4, err := ryn.Open(context.Background(), ryn.Config{
+		Provider: ryn.ProviderAgy,
+		Command:  cmd4,
+		WorkDir:  t.TempDir(),
+		Env:      env4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess4.Close()
+	res4, err4 := sess4.RunTurn(context.Background(), ryn.Turn{Prompt: "work"})
+	if err4 != nil || res4.StopReason != ryn.StopReasonEndTurn {
+		t.Fatalf("expected clean end_turn when model continues, got res=%+v err=%v", res4, err4)
 	}
 }
