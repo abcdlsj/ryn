@@ -612,17 +612,14 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 		var u struct {
 			SessionID string `json:"sessionId"`
 			Update    struct {
-				SessionUpdate string `json:"sessionUpdate"`
-				Content       *struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
-				} `json:"content"`
-				ToolCallID string `json:"toolCallId"`
-				Title      string `json:"title"`
-				Kind       string `json:"kind"`
-				Status     string `json:"status"`
-				Used       int64  `json:"used"`
-				Size       int64  `json:"size"`
+				SessionUpdate string          `json:"sessionUpdate"`
+				Content       json.RawMessage `json:"content"`
+				ToolCallID    string          `json:"toolCallId"`
+				Title         string          `json:"title"`
+				Kind          string          `json:"kind"`
+				Status        string          `json:"status"`
+				Used          int64           `json:"used"`
+				Size          int64           `json:"size"`
 			} `json:"update"`
 		}
 		if json.Unmarshal(raw, &u) != nil {
@@ -633,20 +630,20 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 		}
 		switch u.Update.SessionUpdate {
 		case "agent_message_chunk":
-			if u.Update.Content != nil && u.Update.Content.Text != "" {
-				if msg := extractAgyExecutorError(u.Update.Content.Text); msg != "" {
+			if text := parseACPChunkText(u.Update.Content); text != "" {
+				if msg := extractAgyExecutorError(text); msg != "" {
 					executorErr = msg
 				} else {
 					executorErr = ""
 				}
-				textBuf.WriteString(u.Update.Content.Text)
-				emit(ryn.Event{Type: ryn.EventTextDelta, Text: u.Update.Content.Text})
+				textBuf.WriteString(text)
+				emit(ryn.Event{Type: ryn.EventTextDelta, Text: text})
 			}
 		case "agent_thought_chunk":
-			if u.Update.Content != nil && u.Update.Content.Text != "" {
+			if text := parseACPChunkText(u.Update.Content); text != "" {
 				executorErr = ""
-				reasoningBuf.WriteString(u.Update.Content.Text)
-				emit(ryn.Event{Type: ryn.EventReasoningDelta, Text: u.Update.Content.Text})
+				reasoningBuf.WriteString(text)
+				emit(ryn.Event{Type: ryn.EventReasoningDelta, Text: text})
 			}
 		case "tool_call":
 			executorErr = ""
@@ -675,6 +672,22 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 				ToolCallID: u.Update.ToolCallID,
 				ToolName:   name,
 			})
+			if u.Update.Status == "completed" || u.Update.Status == "failed" {
+				delete(toolStarts, u.Update.ToolCallID)
+				delete(toolNames, u.Update.ToolCallID)
+				var toolErr string
+				if u.Update.Status == "failed" {
+					toolErr = extractACPToolError(u.Update.Content)
+				}
+				emit(ryn.Event{
+					Timestamp:  now,
+					Type:       ryn.EventToolEnded,
+					ToolCallID: u.Update.ToolCallID,
+					ToolName:   name,
+					ToolError:  toolErr,
+					DurationMs: 0,
+				})
+			}
 		case "tool_call_update":
 			if u.Update.Status == "completed" || u.Update.Status == "failed" {
 				now := time.Now().UTC()
@@ -685,12 +698,18 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 				}
 				name := toolNames[u.Update.ToolCallID]
 				if name == "" {
+					name = u.Update.Title
+				}
+				if name == "" {
+					name = u.Update.Kind
+				}
+				if name == "" {
 					name = "tool"
 				}
 				delete(toolNames, u.Update.ToolCallID)
 				var toolErr string
 				if u.Update.Status == "failed" {
-					toolErr = "tool failed"
+					toolErr = extractACPToolError(u.Update.Content)
 				}
 				emit(ryn.Event{
 					Timestamp:  now,
@@ -1288,4 +1307,49 @@ func extractAgyExecutorError(chunk string) string {
 		return strings.TrimSpace(strings.TrimPrefix(trimmed, "⚠"))
 	}
 	return ""
+}
+
+// parseACPChunkText extracts the text payload from an ACP message/thought chunk's
+// object-shaped `content` field (`{"type":"text","text":"..."}`).
+func parseACPChunkText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var c struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &c) != nil {
+		return ""
+	}
+	return c.Text
+}
+
+// extractACPToolError extracts a concise error summary from a failed ACP tool_call_update's
+// polymorphic `content` field (array of content blocks or single object), falling back to "tool failed".
+func extractACPToolError(raw json.RawMessage) string {
+	if len(raw) > 0 {
+		var blocks []struct {
+			Type    string `json:"type"`
+			Text    string `json:"text"`
+			Content *struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		if json.Unmarshal(raw, &blocks) == nil {
+			for _, b := range blocks {
+				if b.Content != nil && strings.TrimSpace(b.Content.Text) != "" {
+					return ryn.RedactPreview(b.Content.Text, 160)
+				}
+				if strings.TrimSpace(b.Text) != "" {
+					return ryn.RedactPreview(b.Text, 160)
+				}
+			}
+		}
+		if text := strings.TrimSpace(parseACPChunkText(raw)); text != "" {
+			return ryn.RedactPreview(text, 160)
+		}
+	}
+	return "tool failed"
 }

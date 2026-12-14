@@ -26,6 +26,10 @@ func TestClassifyUpstreamError(t *testing.T) {
 		`agent executor error: generating and executing: request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": net/http: TLS handshake timeout`,
 		`agent executor error: generating and executing: request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF`,
 		"dial tcp: lookup daily-cloudcode-pa.googleapis.com: no such host",
+		"Request timed out.: Connect Timeout Error (attempted address: api.commandcode.ai:443, timeout: 10000ms) (UND_ERR_CONNECT_TIMEOUT)",
+		"terminated: Body Timeout Error (UND_ERR_BODY_TIMEOUT)",
+		"Connection error.: write EPIPE",
+		"gemini-4-neon is currently experiencing high demand, spikes in demand are usually temporary. Please try again later.",
 	}
 	for _, msg := range authCases {
 		if got := adapter.ClassifyUpstreamError(msg); got != ryn.ErrAuthOrUpstream {

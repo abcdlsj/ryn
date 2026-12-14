@@ -112,7 +112,14 @@ func TestHelperACPServer(t *testing.T) {
 					}})
 					writeJSON(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
 						"sessionId": sessID,
-						"update":    map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "failed"},
+						"update": map[string]any{
+							"sessionUpdate": "tool_call_update",
+							"toolCallId":    "t1",
+							"status":        "failed",
+							"content": []map[string]any{
+								{"type": "content", "content": map[string]any{"type": "text", "text": "exit status 1"}},
+							},
+						},
 					}})
 					writeJSON(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
 						"sessionId": sessID,
@@ -167,7 +174,14 @@ func TestHelperACPServer(t *testing.T) {
 					}})
 					writeJSON(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
 						"sessionId": sessID,
-						"update":    map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "failed"},
+						"update": map[string]any{
+							"sessionUpdate": "tool_call_update",
+							"toolCallId":    "t1",
+							"status":        "failed",
+							"content": []map[string]any{
+								{"type": "content", "content": map[string]any{"type": "text", "text": "exit status 1"}},
+							},
+						},
 					}})
 					writeJSON(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
 						"sessionId": sessID,

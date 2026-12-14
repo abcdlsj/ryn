@@ -149,7 +149,14 @@ func TestHelperAgyServer(t *testing.T) {
 				}})
 				writeJSON(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
 					"sessionId": sessID,
-					"update":    map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "completed"},
+					"update": map[string]any{
+						"sessionUpdate": "tool_call_update",
+						"toolCallId":    "tc1",
+						"status":        "completed",
+						"content": []map[string]any{
+							{"type": "content", "content": map[string]any{"type": "text", "text": "Command exited with code 0.\n"}},
+						},
+					},
 				}})
 				writeJSON(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
 					"sessionId": sessID,
@@ -306,12 +313,24 @@ func TestAgyFullLifecycleHonestCompactAndReplay(t *testing.T) {
 		t.Fatalf("expected Compact rejected with ErrUnsupportedCapability, got ctrl=%+v err=%v", ctrl, err)
 	}
 
+	var sawToolStarted, sawToolEnded bool
 	res, err := sess.RunTurn(context.Background(), ryn.Turn{
 		SystemPrompt: "APPEND_SYS",
 		Prompt:       "hello agy",
+		OnEvent: func(ev ryn.Event) {
+			if ev.Type == ryn.EventToolStarted && ev.ToolCallID == "tc1" {
+				sawToolStarted = true
+			}
+			if ev.Type == ryn.EventToolEnded && ev.ToolCallID == "tc1" {
+				sawToolEnded = true
+			}
+		},
 	})
 	if err != nil {
 		t.Fatalf("RunTurn failed: %v", err)
+	}
+	if !sawToolStarted || !sawToolEnded {
+		t.Fatalf("expected EventToolStarted and EventToolEnded for tc1 with array content, got started=%v ended=%v", sawToolStarted, sawToolEnded)
 	}
 	if res.Text != "[APPEND_SYS]agy:hello agy" || res.Reasoning != "thought" || res.StopReason != ryn.StopReasonEndTurn {
 		t.Fatalf("unexpected TurnResult: %+v", res)
