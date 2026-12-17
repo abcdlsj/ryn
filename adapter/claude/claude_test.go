@@ -287,7 +287,7 @@ func TestClaudeFullLifecycleRecorderAndReplay(t *testing.T) {
 	if res.Text != "[SYS]reply:hello claude" || res.Reasoning != "analyzing" || res.StopReason != ryn.StopReasonEndTurn {
 		t.Fatalf("unexpected TurnResult: %+v", res)
 	}
-	if res.Usage.InputTokens != 300 || res.Usage.CachedInputTokens != 200 || res.Usage.ContextWindowTokens != 200000 {
+	if res.Usage.InputTokens != 300 || res.Usage.CachedInputTokens != 200 || res.Usage.CacheWriteInputTokens != 50 || res.Usage.ContextWindowTokens != 200000 {
 		t.Fatalf("unexpected usage (including get_context_usage): %+v", res.Usage)
 	}
 	if res.Metrics.ToolCalls != 1 || res.Metrics.ToolStats["Read"].Calls != 1 {

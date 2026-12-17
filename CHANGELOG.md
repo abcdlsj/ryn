@@ -2,6 +2,13 @@
 
 All notable changes to `ryn` are documented in this file.
 
+## v0.2.2 - 2026-12-17
+
+Reports how much of a turn's cached input was written to the prompt cache, so callers can tell cache writes from much cheaper cache reads.
+
+### Added
+- **Cache write split (`Usage.CacheWriteInputTokens`)**: The `claude` adapter fills it from `cache_creation_input_tokens`. It is a subset of `CachedInputTokens`, which keeps its existing meaning; other adapters leave it at zero.
+
 ## v0.2.1 - 2026-12-17
 
 Adds `Config.DisallowedTools` so callers can remove built-in provider tools (for example runtime-local schedulers) from a session, and hardens `agy` / ACP tool update and transient error handling.

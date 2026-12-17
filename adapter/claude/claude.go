@@ -618,9 +618,10 @@ func (s *Session) runTurnLocked(ctx context.Context, turn ryn.Turn) (*ryn.TurnRe
 
 	if finalResult.Usage != nil {
 		turnUsage = ryn.Usage{
-			InputTokens:       finalResult.Usage.InputTokens,
-			CachedInputTokens: finalResult.Usage.CacheReadInputTokens + finalResult.Usage.CacheCreationInputTokens,
-			OutputTokens:      finalResult.Usage.OutputTokens,
+			InputTokens:           finalResult.Usage.InputTokens,
+			CachedInputTokens:     finalResult.Usage.CacheReadInputTokens + finalResult.Usage.CacheCreationInputTokens,
+			CacheWriteInputTokens: finalResult.Usage.CacheCreationInputTokens,
+			OutputTokens:          finalResult.Usage.OutputTokens,
 		}
 	}
 

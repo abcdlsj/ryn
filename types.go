@@ -195,12 +195,16 @@ const (
 
 // Usage captures token and context window consumption for a turn or session.
 type Usage struct {
-	InputTokens         int64   `json:"input_tokens,omitempty"`
-	CachedInputTokens   int64   `json:"cached_input_tokens,omitempty"`
-	OutputTokens        int64   `json:"output_tokens,omitempty"`
-	ReasoningTokens     int64   `json:"reasoning_tokens,omitempty"`
-	ContextWindowTokens int64   `json:"context_window_tokens,omitempty"`
-	ContextRatio        float64 `json:"context_ratio,omitempty"`
+	InputTokens       int64 `json:"input_tokens,omitempty"`
+	CachedInputTokens int64 `json:"cached_input_tokens,omitempty"`
+	// CacheWriteInputTokens is the part of CachedInputTokens that was written to the prompt
+	// cache rather than read from it (Claude cache_creation_input_tokens). Zero when the
+	// provider does not report the split.
+	CacheWriteInputTokens int64   `json:"cache_write_input_tokens,omitempty"`
+	OutputTokens          int64   `json:"output_tokens,omitempty"`
+	ReasoningTokens       int64   `json:"reasoning_tokens,omitempty"`
+	ContextWindowTokens   int64   `json:"context_window_tokens,omitempty"`
+	ContextRatio          float64 `json:"context_ratio,omitempty"`
 }
 
 // EffectiveContextRatio returns ContextRatio if explicitly populated, or
@@ -222,6 +226,7 @@ func (u Usage) EffectiveContextRatio() float64 {
 func (u *Usage) Add(other Usage) {
 	u.InputTokens += other.InputTokens
 	u.CachedInputTokens += other.CachedInputTokens
+	u.CacheWriteInputTokens += other.CacheWriteInputTokens
 	u.OutputTokens += other.OutputTokens
 	u.ReasoningTokens += other.ReasoningTokens
 	if other.ContextWindowTokens > 0 {
