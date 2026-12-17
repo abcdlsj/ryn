@@ -112,6 +112,7 @@ type Capabilities struct {
 	Isolation        bool             `json:"isolation"`
 	MCPTransports    []MCPTransport   `json:"mcp_transports,omitempty"`
 	Skills           bool             `json:"skills"`
+	DisallowedTools  bool             `json:"disallowed_tools"`
 }
 
 // SupportsMCPTransport reports whether c declares support for transport t.

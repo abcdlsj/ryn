@@ -112,4 +112,13 @@ func TestValidateConfigAndCapabilitiesMCPAndSkills(t *testing.T) {
 	if err := ryn.ValidateCapabilities(cfg, fullCaps); err != nil {
 		t.Fatalf("expected fullCaps to accept cfg, got: %v", err)
 	}
+	withTools := cfg
+	withTools.DisallowedTools = []string{"CronCreate"}
+	if err := ryn.ValidateCapabilities(withTools, fullCaps); ryn.CodeOf(err) != ryn.ErrUnsupportedCapability {
+		t.Fatalf("expected ErrUnsupportedCapability for DisallowedTools, got: %v", err)
+	}
+	fullCaps.DisallowedTools = true
+	if err := ryn.ValidateCapabilities(withTools, fullCaps); err != nil {
+		t.Fatalf("expected DisallowedTools capability to accept cfg, got: %v", err)
+	}
 }

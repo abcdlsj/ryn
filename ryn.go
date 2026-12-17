@@ -33,6 +33,8 @@ type Config struct {
 	Guardrails   GuardrailsConfig // Optional: MaxToolCallsPerTurn, ContextUsageWarnRatio, etc.
 	MCPServers   []MCPServer      // Optional explicit MCP server allowlist.
 	SkillDirs    []string         // Optional explicit skill file/directory allowlist.
+	// DisallowedTools names built-in provider tools to remove from the session (e.g. "CronCreate").
+	DisallowedTools []string
 
 	// Opt-in Observability.
 	Observer     Observer       // Optional hook for OTel / Prometheus / slog.
@@ -203,6 +205,9 @@ func ValidateCapabilities(cfg Config, caps Capabilities) error {
 	}
 	if len(cfg.SkillDirs) > 0 && !caps.Skills {
 		return NewError(ErrUnsupportedCapability, cfg.Provider, "open", "provider does not support explicit skill directories")
+	}
+	if len(cfg.DisallowedTools) > 0 && !caps.DisallowedTools {
+		return NewError(ErrUnsupportedCapability, cfg.Provider, "open", "provider does not support disallowed tools")
 	}
 	return nil
 }

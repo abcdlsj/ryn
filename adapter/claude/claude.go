@@ -54,6 +54,7 @@ func Capabilities() ryn.Capabilities {
 		Isolation:        true,
 		MCPTransports:    []ryn.MCPTransport{ryn.MCPTransportStdio, ryn.MCPTransportHTTP},
 		Skills:           true,
+		DisallowedTools:  true,
 	}
 }
 
@@ -258,6 +259,9 @@ func (s *Session) ensureStartedLocked(systemPrompt string) error {
 		"--permission-mode", "bypassPermissions",
 	}
 	args = append(args, s.iso.ExtraArgs...)
+	if tools := nonEmpty(s.cfg.DisallowedTools); len(tools) > 0 {
+		args = append(args, "--disallowedTools", strings.Join(tools, ","))
+	}
 	if strings.TrimSpace(s.cfg.Model) != "" {
 		args = append(args, "--model", s.cfg.Model)
 	}
@@ -1183,5 +1187,15 @@ func (q *msgQueue) drain() []streamMsg {
 	}
 	out := q.msgs
 	q.msgs = nil
+	return out
+}
+
+func nonEmpty(items []string) []string {
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		if it = strings.TrimSpace(it); it != "" {
+			out = append(out, it)
+		}
+	}
 	return out
 }

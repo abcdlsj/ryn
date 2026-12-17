@@ -42,6 +42,7 @@ func TestHelperClaudeProcess(t *testing.T) {
 	var sysPromptFile string
 	var resumeID string
 	var permMode string
+	var disallowed string
 	for i := 0; i < len(os.Args); i++ {
 		switch os.Args[i] {
 		case "--version":
@@ -59,7 +60,15 @@ func TestHelperClaudeProcess(t *testing.T) {
 			if i+1 < len(os.Args) {
 				permMode = os.Args[i+1]
 			}
+		case "--disallowedTools":
+			if i+1 < len(os.Args) {
+				disallowed = os.Args[i+1]
+			}
 		}
+	}
+	if want := os.Getenv("CLAUDE_EXPECT_DISALLOWED"); want != disallowed {
+		fmt.Fprintf(os.Stderr, "expected --disallowedTools %q, got %q\n", want, disallowed)
+		os.Exit(2)
 	}
 	if permMode != "bypassPermissions" {
 		fmt.Fprintf(os.Stderr, "expected --permission-mode bypassPermissions, got %q\n", permMode)
@@ -459,5 +468,25 @@ func TestClaudeProbe(t *testing.T) {
 	pr := ryn.Probe(context.Background(), ryn.ProviderClaude, exe, "-test.run=^TestHelperClaudeProcess$", "--")
 	if !pr.Installed || !strings.Contains(pr.Version, "2.1.0-fake") {
 		t.Fatalf("unexpected probe result: %+v", pr)
+	}
+}
+
+func TestClaudeDisallowedToolsFlag(t *testing.T) {
+	cmd, env := claudeHelperCmd(t, "normal")
+	env["CLAUDE_EXPECT_DISALLOWED"] = "CronCreate,ScheduleWakeup"
+	sess, err := ryn.Open(context.Background(), ryn.Config{
+		Provider:        ryn.ProviderClaude,
+		Command:         cmd,
+		WorkDir:         t.TempDir(),
+		Env:             env,
+		Isolation:       ryn.Isolated(t.TempDir()),
+		DisallowedTools: []string{"CronCreate", " ", "ScheduleWakeup"},
+	})
+	if err != nil {
+		t.Fatalf("ryn.Open claude failed: %v", err)
+	}
+	defer sess.Close()
+	if _, err := sess.RunTurn(context.Background(), ryn.Turn{SystemPrompt: "SYS", Prompt: "hi"}); err != nil {
+		t.Fatalf("RunTurn with disallowed tools: %v", err)
 	}
 }

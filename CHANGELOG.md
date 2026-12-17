@@ -2,6 +2,16 @@
 
 All notable changes to `ryn` are documented in this file.
 
+## v0.2.1 - 2026-12-17
+
+Adds `Config.DisallowedTools` so callers can remove built-in provider tools (for example runtime-local schedulers) from a session, and hardens `agy` / ACP tool update and transient error handling.
+
+### Added
+- **Disallowed tools (`Config.DisallowedTools`, `Capabilities.DisallowedTools`)**: The `claude` adapter passes the list as `--disallowedTools`; other adapters refuse on open with `unsupported_capability` instead of ignoring it.
+
+### Fixed
+- **Agy / ACP (`adapter/agy`, `acp`, `adapter`)**: Handle array `tool_call_update` content and classify transient timeout/EPIPE errors as retryable upstream failures.
+
 ## v0.2.0 - 2026-12-12
 
 Adds a reusable, pure-Go-stdlib `acp` package (`github.com/abcdlsj/ryn/acp`) providing low-level Agent Client Protocol (ACP v1) JSON-RPC 2.0 transport, protocol types, login-shell sentinel process launching, and an optional detachable Unix-socket process holder for daemon-restart survival.
