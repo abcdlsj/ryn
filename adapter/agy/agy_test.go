@@ -251,6 +251,13 @@ func TestHelperAgyServer(t *testing.T) {
 				}})
 				writeJSON(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
 
+			case "quota_reached":
+				writeJSON(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+					"sessionId": sessID,
+					"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h18m55s.\n"}},
+				}})
+				writeJSON(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
+
 			case "stop_reason_error":
 				writeJSON(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "error"}})
 
@@ -559,7 +566,27 @@ func TestAgyExecutorErrorSurfacesAsTurnError(t *testing.T) {
 		t.Fatalf("expected ErrProtocolError + StopReasonError, got res=%+v err=%v", res3, err3)
 	}
 
-	// 4. Subsequent normal model text clears any earlier matching text (no false positive).
+	// 4. Quota exhaustion emitted as a bare "⚠ Individual quota reached ..." chunk with end_turn.
+	cmdQ, envQ := agyHelperCmd(t, "quota_reached")
+	sessQ, err := ryn.Open(context.Background(), ryn.Config{
+		Provider: ryn.ProviderAgy,
+		Command:  cmdQ,
+		WorkDir:  t.TempDir(),
+		Env:      envQ,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sessQ.Close()
+	resQ, errQ := sessQ.RunTurn(context.Background(), ryn.Turn{Prompt: "work"})
+	if !ryn.IsCode(errQ, ryn.ErrAuthOrUpstream) || resQ == nil || resQ.StopReason != ryn.StopReasonError {
+		t.Fatalf("expected quota chunk as ErrAuthOrUpstream + StopReasonError, got res=%+v err=%v", resQ, errQ)
+	}
+	if !strings.Contains(errQ.Error(), "Resets in 2h18m55s") {
+		t.Fatalf("quota error should keep the reset hint, got %v", errQ)
+	}
+
+	// 5. Subsequent normal model text clears any earlier matching text (no false positive).
 	cmd4, env4 := agyHelperCmd(t, "executor_error_recovered")
 	sess4, err := ryn.Open(context.Background(), ryn.Config{
 		Provider: ryn.ProviderAgy,

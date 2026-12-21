@@ -1296,7 +1296,8 @@ func (q *updateQueue) drain() []json.RawMessage {
 
 // extractAgyExecutorError detects agy ACP's synthetic executor error chunks
 // (emitted as agent_message_chunk followed by stopReason="end_turn" rather than
-// a JSON-RPC error response).
+// a JSON-RPC error response). Quota exhaustion arrives the same way but without
+// the executor prefix, e.g. "⚠ Individual quota reached. ... Resets in 2h18m55s.".
 func extractAgyExecutorError(chunk string) string {
 	trimmed := strings.TrimSpace(chunk)
 	const (
@@ -1305,6 +1306,12 @@ func extractAgyExecutorError(chunk string) string {
 	)
 	if strings.HasPrefix(trimmed, prefixExec) || strings.HasPrefix(trimmed, prefixConstruct) {
 		return strings.TrimSpace(strings.TrimPrefix(trimmed, "⚠"))
+	}
+	if strings.HasPrefix(trimmed, "⚠") {
+		lower := strings.ToLower(trimmed)
+		if strings.Contains(lower, "quota reached") || strings.Contains(lower, "quota exceeded") || strings.Contains(lower, "resource_exhausted") {
+			return strings.TrimSpace(strings.TrimPrefix(trimmed, "⚠"))
+		}
 	}
 	return ""
 }

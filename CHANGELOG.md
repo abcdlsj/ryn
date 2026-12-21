@@ -2,6 +2,13 @@
 
 All notable changes to `ryn` are documented in this file.
 
+## v0.2.3 - 2026-12-21
+
+Treats agy's quota-exhausted reply as a turn error instead of a normal answer, so callers can pause and retry after the reset.
+
+### Fixed
+- **Agy quota exhaustion (`adapter/agy`)**: When the plan quota runs out, agy sends a bare `⚠ Individual quota reached. ... Resets in 2h18m55s.` chunk and ends with `stopReason=end_turn`. The adapter now reports it as `auth_or_upstream` with `StopReasonError` and keeps the reset hint in the message.
+
 ## v0.2.2 - 2026-12-17
 
 Reports how much of a turn's cached input was written to the prompt cache, so callers can tell cache writes from much cheaper cache reads.
