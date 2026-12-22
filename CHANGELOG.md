@@ -2,6 +2,13 @@
 
 All notable changes to `ryn` are documented in this file.
 
+## v0.2.4 - 2026-12-22
+
+The `claude` adapter keeps a turn open while Claude Code background tasks are still running, so the follow-up run Claude starts when a task finishes is part of the same turn instead of being dropped.
+
+### Fixed
+- **Background tasks (`adapter/claude`)**: Claude Code emits `result` and then, when a `run_in_background` Bash command, Monitor, or async subagent finishes, sends `task_notification` and starts a new run by itself. `RunTurn` used to return on the first `result`, so those runs had no reader and their output was lost. The adapter now tracks `background_tasks_changed` and, after a `result` with tasks pending, waits for the follow-up runs. It also waits 2s for a follow-up run when a notification arrived late in the run. Text and usage are summed across runs. The wait is capped at 30 minutes per turn so long-lived processes cannot pin it. `Steer` still works while waiting, and `Abort` ends a waiting turn with `aborted`.
+
 ## v0.2.3 - 2026-12-21
 
 Treats agy's quota-exhausted reply as a turn error instead of a normal answer, so callers can pause and retry after the reset.

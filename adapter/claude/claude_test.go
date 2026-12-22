@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/abcdlsj/ryn"
-	_ "github.com/abcdlsj/ryn/adapter/claude"
+	"github.com/abcdlsj/ryn/adapter/claude"
 	"github.com/abcdlsj/ryn/recorder"
 	"github.com/abcdlsj/ryn/session"
 	ryntest "github.com/abcdlsj/ryn/testing"
@@ -228,6 +228,70 @@ func TestHelperClaudeProcess(t *testing.T) {
 							"content": []map[string]any{{"type": "text", "text": "|steer:" + prompt}},
 						},
 					})
+				}
+
+			case "background", "background_forever", "notify_inflight":
+				text := func(id, t string) {
+					writeJSON(map[string]any{
+						"type":    "assistant",
+						"message": map[string]any{"id": id, "content": []map[string]any{{"type": "text", "text": t}}},
+					})
+				}
+				result := func(out int) {
+					writeJSON(map[string]any{
+						"type": "result", "session_id": sessionID, "is_error": false,
+						"usage": map[string]any{"input_tokens": 10, "output_tokens": out},
+					})
+				}
+				tasks := func(n int) {
+					list := []map[string]any{}
+					for i := 0; i < n; i++ {
+						list = append(list, map[string]any{"task_id": fmt.Sprintf("b%d", i), "task_type": "local_bash"})
+					}
+					writeJSON(map[string]any{"type": "system", "subtype": "background_tasks_changed", "tasks": list})
+				}
+				notify := func() {
+					writeJSON(map[string]any{"type": "system", "subtype": "task_notification", "task_id": "b0", "status": "completed"})
+				}
+				if !strings.Contains(prompt, "bg") {
+					// Steer or follow-up user frame: answer in its own run.
+					writeJSON(map[string]any{"type": "system", "subtype": "init"})
+					text("msg-s", "steered:"+prompt)
+					result(1)
+					continue
+				}
+				writeJSON(map[string]any{"type": "system", "subtype": "init"})
+				switch mode {
+				case "background":
+					tasks(1)
+					text("msg-a", "started")
+					result(2)
+					go func() {
+						time.Sleep(150 * time.Millisecond)
+						notify()
+						tasks(0)
+						writeJSON(map[string]any{"type": "system", "subtype": "init"})
+						text("msg-b", "finished")
+						result(3)
+					}()
+				case "background_forever":
+					tasks(1)
+					text("msg-a", "started")
+					result(2)
+				case "notify_inflight":
+					// The task finishes mid-run but its notification lands after the last model
+					// call, so claude starts a follow-up run right after the result.
+					tasks(1)
+					text("msg-a", "started")
+					notify()
+					tasks(0)
+					result(2)
+					go func() {
+						time.Sleep(50 * time.Millisecond)
+						writeJSON(map[string]any{"type": "system", "subtype": "init"})
+						text("msg-b", "finished")
+						result(3)
+					}()
 				}
 
 			case "budget":
@@ -488,5 +552,112 @@ func TestClaudeDisallowedToolsFlag(t *testing.T) {
 	defer sess.Close()
 	if _, err := sess.RunTurn(context.Background(), ryn.Turn{SystemPrompt: "SYS", Prompt: "hi"}); err != nil {
 		t.Fatalf("RunTurn with disallowed tools: %v", err)
+	}
+}
+
+func openClaudeHelper(t *testing.T, mode string) ryn.Session {
+	t.Helper()
+	cmd, env := claudeHelperCmd(t, mode)
+	sess, err := ryn.Open(context.Background(), ryn.Config{
+		Provider: ryn.ProviderClaude,
+		Command:  cmd,
+		WorkDir:  t.TempDir(),
+		Env:      env,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sess.Close() })
+	return sess
+}
+
+func TestClaudeTurnWaitsForBackgroundFollowUp(t *testing.T) {
+	sess := openClaudeHelper(t, "background")
+	res, err := sess.RunTurn(context.Background(), ryn.Turn{Prompt: "bg build"})
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if res.Text != "started\n\nfinished" {
+		t.Fatalf("text = %q, want both runs", res.Text)
+	}
+	if res.Usage.InputTokens != 20 || res.Usage.OutputTokens != 5 {
+		t.Fatalf("usage = %+v, want summed across runs", res.Usage)
+	}
+
+	// The next turn starts clean and ends on its own result.
+	res, err = sess.RunTurn(context.Background(), ryn.Turn{Prompt: "next"})
+	if err != nil || res.Text != "steered:next" {
+		t.Fatalf("second turn res=%+v err=%v", res, err)
+	}
+}
+
+func TestClaudeTurnCatchesFollowUpAfterLateNotification(t *testing.T) {
+	sess := openClaudeHelper(t, "notify_inflight")
+	res, err := sess.RunTurn(context.Background(), ryn.Turn{Prompt: "bg build"})
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if res.Text != "started\n\nfinished" {
+		t.Fatalf("text = %q, want follow-up run included", res.Text)
+	}
+}
+
+func TestClaudeBackgroundWaitLimitEndsTurn(t *testing.T) {
+	defer claude.SetBackgroundWaitForTest(200*time.Millisecond, 50*time.Millisecond)()
+	sess := openClaudeHelper(t, "background_forever")
+	start := time.Now()
+	res, err := sess.RunTurn(context.Background(), ryn.Turn{Prompt: "bg server"})
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if res.StopReason != ryn.StopReasonEndTurn || res.Text != "started" {
+		t.Fatalf("res = %+v", res)
+	}
+	if d := time.Since(start); d < 200*time.Millisecond || d > 5*time.Second {
+		t.Fatalf("turn ended after %v, want about the wait limit", d)
+	}
+}
+
+func TestClaudeSteerAndAbortWhileWaitingForBackground(t *testing.T) {
+	sess := openClaudeHelper(t, "background_forever")
+	type out struct {
+		res *ryn.TurnResult
+		err error
+	}
+	done := make(chan out, 1)
+	go func() {
+		res, err := sess.RunTurn(context.Background(), ryn.Turn{Prompt: "bg server"})
+		done <- out{res, err}
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := sess.Steer(context.Background(), "ping"); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("turn never became steerable")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+	select {
+	case o := <-done:
+		t.Fatalf("turn ended while a background task was pending: %+v %v", o.res, o.err)
+	default:
+	}
+	if _, err := sess.Abort(context.Background()); err != nil {
+		t.Fatalf("Abort: %v", err)
+	}
+	select {
+	case o := <-done:
+		if !ryn.IsCode(o.err, ryn.ErrAborted) {
+			t.Fatalf("err = %v, want ErrAborted", o.err)
+		}
+		if !strings.Contains(o.res.Text, "steered:ping") {
+			t.Fatalf("text = %q, want steered run output", o.res.Text)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("abort did not end the waiting turn")
 	}
 }

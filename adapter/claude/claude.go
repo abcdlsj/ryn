@@ -33,6 +33,19 @@ const (
 	stderrTailLimit   = 2048
 )
 
+// Claude Code keeps running after a `result` frame when background tasks (Bash with
+// run_in_background, Monitor, async subagents) are still pending: on completion it emits
+// `task_notification` and starts a follow-up run on its own. RunTurn keeps the turn open
+// across those follow-up runs so their output is not dropped.
+var (
+	// backgroundWaitLimit caps how long one turn waits for pending background tasks after a
+	// result, so long-lived processes (dev servers, open-ended monitors) cannot pin the turn.
+	backgroundWaitLimit = 30 * time.Minute
+	// followUpGrace is how long to wait for a follow-up run after a result when a task
+	// notification arrived during the run and may not have been consumed by it.
+	followUpGrace = 2 * time.Second
+)
+
 var sessionSeq atomic.Uint64
 
 func init() {
@@ -100,7 +113,12 @@ func (f *Factory) Open(ctx context.Context, cfg ryn.Config) (ryn.Session, error)
 type activeTurn struct {
 	sp     *streamProcess
 	turnID string
+
+	abortOnce sync.Once
+	aborted   chan struct{}
 }
+
+func (h *activeTurn) markAborted() { h.abortOnce.Do(func() { close(h.aborted) }) }
 
 // Session drives a persistent `claude -p --input-format stream-json --output-format stream-json` subprocess.
 type Session struct {
@@ -368,7 +386,8 @@ func (s *Session) runTurnLocked(ctx context.Context, turn ryn.Turn) (*ryn.TurnRe
 	turnID := fmt.Sprintf("turn-%d", s.turnCounter)
 	startTime := time.Now().UTC()
 
-	s.active.Store(&activeTurn{sp: sp, turnID: turnID})
+	turnHandle := &activeTurn{sp: sp, turnID: turnID, aborted: make(chan struct{})}
+	s.active.Store(turnHandle)
 	defer s.active.Store(nil)
 
 	q := newMsgQueue()
@@ -405,7 +424,20 @@ func (s *Session) runTurnLocked(ctx context.Context, turn ryn.Turn) (*ryn.TurnRe
 		budgetMsg     string
 		done          bool
 		finalResult   streamMsg
+
+		// Background follow-up tracking (see backgroundWaitLimit).
+		awaitingRun     bool      // a result arrived; waiting for a follow-up run
+		notifiedThisRun bool      // task_notification seen since the current run started
+		bgDeadline      time.Time // set on the first wait for background tasks
+		graceC          <-chan time.Time
+		bgTimer         *time.Timer
+		abortC          = turnHandle.aborted
 	)
+	defer func() {
+		if bgTimer != nil {
+			bgTimer.Stop()
+		}
+	}()
 
 	emit := func(ev ryn.Event) {
 		ev.Seq = s.nextSeq()
@@ -444,6 +476,18 @@ func (s *Session) runTurnLocked(ctx context.Context, turn ryn.Turn) (*ryn.TurnRe
 			}
 			if m.Subtype == "api_retry" {
 				s.metrics.RecordRetry()
+			}
+			switch m.Subtype {
+			case "init":
+				// A new run consumes every notification queued before it.
+				if awaitingRun && textBuf.Len() > 0 {
+					textBuf.WriteString("\n\n")
+				}
+				awaitingRun = false
+				notifiedThisRun = false
+				graceC = nil
+			case "task_notification":
+				notifiedThisRun = true
 			}
 
 		case "assistant":
@@ -562,6 +606,31 @@ func (s *Session) runTurnLocked(ctx context.Context, turn ryn.Turn) (*ryn.TurnRe
 
 		case "result":
 			finalResult = m
+			addResultUsage(&turnUsage, m.Usage)
+			notified := notifiedThisRun
+			notifiedThisRun = false
+			if m.IsError || budgetTripped {
+				done = true
+				return
+			}
+			now := time.Now()
+			if sp.backgroundTasks() > 0 {
+				if bgDeadline.IsZero() {
+					bgDeadline = now.Add(backgroundWaitLimit)
+				}
+				if remaining := bgDeadline.Sub(now); remaining > 0 {
+					awaitingRun = true
+					if bgTimer == nil {
+						bgTimer = time.NewTimer(remaining)
+					}
+					return
+				}
+			}
+			if notified {
+				awaitingRun = true
+				graceC = time.After(followUpGrace)
+				return
+			}
 			done = true
 		}
 	}
@@ -579,8 +648,28 @@ func (s *Session) runTurnLocked(ctx context.Context, turn ryn.Turn) (*ryn.TurnRe
 			}
 			continue
 		}
+		var bgC <-chan time.Time
+		if bgTimer != nil && awaitingRun {
+			bgC = bgTimer.C
+		}
 		select {
 		case <-q.signal:
+		case <-graceC:
+			if awaitingRun {
+				done = true
+			}
+			graceC = nil
+		case <-bgC:
+			// Wait limit reached with background tasks still pending; end the turn normally.
+			done = true
+		case <-abortC:
+			if awaitingRun {
+				// No run in progress, so interrupt yields no result frame; end here.
+				stopReason = ryn.StopReasonAborted
+				runErr = ryn.NewError(ryn.ErrAborted, ryn.ProviderClaude, "run_turn", "turn aborted while waiting for background tasks")
+				done = true
+			}
+			abortC = nil
 		case <-ctx.Done():
 			iCtx, cancel := context.WithTimeout(context.Background(), interruptTimeout)
 			_, _ = sp.control(iCtx, "interrupt", nil)
@@ -614,15 +703,6 @@ func (s *Session) runTurnLocked(ctx context.Context, turn ryn.Turn) (*ryn.TurnRe
 		s.providerSessionID = finalResult.SessionID
 		fp := session.FingerprintFromConfig(s.cfg, turn.SystemPrompt)
 		_ = session.Save(s.cfg.SessionStore, s.cfg.SessionKey, finalResult.SessionID, fp)
-	}
-
-	if finalResult.Usage != nil {
-		turnUsage = ryn.Usage{
-			InputTokens:           finalResult.Usage.InputTokens,
-			CachedInputTokens:     finalResult.Usage.CacheReadInputTokens + finalResult.Usage.CacheCreationInputTokens,
-			CacheWriteInputTokens: finalResult.Usage.CacheCreationInputTokens,
-			OutputTokens:          finalResult.Usage.OutputTokens,
-		}
 	}
 
 	// Best-effort query get_context_usage when alive to populate context window ratio.
@@ -768,6 +848,9 @@ func (s *Session) Abort(ctx context.Context) (ryn.ControlResult, error) {
 		return ryn.ControlResult{Status: ryn.ControlRejected, Reason: "no active turn"},
 			ryn.NewError(ryn.ErrNoActiveTurn, ryn.ProviderClaude, "abort", "no active turn to abort")
 	}
+	// Mark first: a turn waiting for background tasks has no run to interrupt, and claude may
+	// reject the interrupt in that state.
+	h.markAborted()
 	aCtx, cancel := context.WithTimeout(ctx, interruptTimeout)
 	defer cancel()
 	if _, err := h.sp.control(aCtx, "interrupt", nil); err != nil {
@@ -930,6 +1013,18 @@ func userMessage(text string) map[string]any {
 	}
 }
 
+// addResultUsage accumulates one result frame's usage; a turn spanning follow-up runs
+// reports the sum.
+func addResultUsage(u *ryn.Usage, su *streamUsage) {
+	if su == nil {
+		return
+	}
+	u.InputTokens += su.InputTokens
+	u.CachedInputTokens += su.CacheReadInputTokens + su.CacheCreationInputTokens
+	u.CacheWriteInputTokens += su.CacheCreationInputTokens
+	u.OutputTokens += su.OutputTokens
+}
+
 type streamUsage struct {
 	InputTokens              int64 `json:"input_tokens"`
 	OutputTokens             int64 `json:"output_tokens"`
@@ -938,17 +1033,18 @@ type streamUsage struct {
 }
 
 type streamMsg struct {
-	Type            string          `json:"type"`
-	Subtype         string          `json:"subtype"`
-	SessionID       string          `json:"session_id"`
-	Model           string          `json:"model"`
-	ParentToolUseID *string         `json:"parent_tool_use_id"`
-	Message         json.RawMessage `json:"message"`
-	IsError         bool            `json:"is_error"`
-	Result          string          `json:"result"`
-	Errors          []string        `json:"errors"`
-	Usage           *streamUsage    `json:"usage"`
-	RequestID       string          `json:"request_id"`
+	Type            string            `json:"type"`
+	Subtype         string            `json:"subtype"`
+	SessionID       string            `json:"session_id"`
+	Model           string            `json:"model"`
+	ParentToolUseID *string           `json:"parent_tool_use_id"`
+	Message         json.RawMessage   `json:"message"`
+	IsError         bool              `json:"is_error"`
+	Result          string            `json:"result"`
+	Errors          []string          `json:"errors"`
+	Usage           *streamUsage      `json:"usage"`
+	Tasks           []json.RawMessage `json:"tasks"`
+	RequestID       string            `json:"request_id"`
 	Response        *struct {
 		Subtype   string          `json:"subtype"`
 		RequestID string          `json:"request_id"`
@@ -987,6 +1083,10 @@ type streamProcess struct {
 
 	onMsg atomic.Pointer[func(streamMsg)]
 
+	// bgTasks mirrors the latest `background_tasks_changed` list length. It is tracked for the
+	// process lifetime, including between turns.
+	bgTasks atomic.Int32
+
 	stderrMu  sync.Mutex
 	stderrBuf []byte
 
@@ -1005,6 +1105,8 @@ func newStreamProcess(p *proc.Process, onFrame func(ryn.RawFrameDirection, []byt
 	go sp.readStdoutLoop(p.Stdout())
 	return sp
 }
+
+func (sp *streamProcess) backgroundTasks() int { return int(sp.bgTasks.Load()) }
 
 func (sp *streamProcess) exited() bool {
 	select {
@@ -1127,6 +1229,9 @@ func (sp *streamProcess) dispatchLine(raw []byte) {
 			},
 		})
 	default:
+		if m.Type == "system" && m.Subtype == "background_tasks_changed" {
+			sp.bgTasks.Store(int32(len(m.Tasks)))
+		}
 		if fn := sp.onMsg.Load(); fn != nil {
 			(*fn)(m)
 		}
