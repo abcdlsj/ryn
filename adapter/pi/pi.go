@@ -910,7 +910,7 @@ func (s *Session) Compact(ctx context.Context) (ryn.ControlResult, error) {
 			ryn.NewError(ryn.ErrNoActiveTurn, ryn.ProviderPi, "compact", "no active pi process to compact")
 	}
 
-	cCtx, cancel := context.WithTimeout(ctx, compactTimeout)
+	cCtx, cancel := adapter.CompactContext(ctx, compactTimeout)
 	defer cancel()
 	if _, err := s.rp.call(cCtx, "compact", nil); err != nil {
 		return ryn.ControlResult{Status: ryn.ControlRejected, Reason: ryn.RedactText(err.Error())},

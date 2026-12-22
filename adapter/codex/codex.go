@@ -886,7 +886,7 @@ func (s *Session) Compact(ctx context.Context) (ryn.ControlResult, error) {
 			ryn.NewError(ryn.ErrNoActiveTurn, ryn.ProviderCodex, "compact", "no active thread to compact")
 	}
 
-	cCtx, cancel := context.WithTimeout(ctx, compactTimeout)
+	cCtx, cancel := adapter.CompactContext(ctx, compactTimeout)
 	defer cancel()
 	_, err := s.rpc.call(cCtx, "thread/compact/start", map[string]any{
 		"threadId": s.threadID,

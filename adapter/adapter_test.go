@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/abcdlsj/ryn"
 	"github.com/abcdlsj/ryn/adapter"
@@ -81,4 +82,19 @@ func TestProbeBinaryAndMustRegister(t *testing.T) {
 		}
 	}()
 	adapter.MustRegister(nil)
+}
+
+func TestCompactContextPrefersCallerDeadline(t *testing.T) {
+	ctx, cancel := adapter.CompactContext(context.Background(), time.Minute)
+	defer cancel()
+	if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > time.Minute {
+		t.Fatalf("default deadline = %v %v", dl, ok)
+	}
+	parent, pcancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer pcancel()
+	ctx2, cancel2 := adapter.CompactContext(parent, time.Minute)
+	defer cancel2()
+	if dl, _ := ctx2.Deadline(); time.Until(dl) < 9*time.Minute {
+		t.Fatalf("caller deadline should win, got %v", time.Until(dl))
+	}
 }

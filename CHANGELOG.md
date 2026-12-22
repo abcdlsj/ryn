@@ -2,6 +2,13 @@
 
 All notable changes to `ryn` are documented in this file.
 
+## v0.2.5 - 2026-12-22
+
+`Compact` on the `claude`, `codex`, and `pi` adapters now honors a caller deadline longer than the 60s default, so callers can compact a large context without it timing out.
+
+### Changed
+- **Compact timeout (`adapter.CompactContext`)**: When the context passed to `Compact` has a deadline, that deadline applies instead of the adapter's 60s default. Without one, the default is unchanged.
+
 ## v0.2.4 - 2026-12-22
 
 The `claude` adapter keeps a turn open while Claude Code background tasks are still running, so the follow-up run Claude starts when a task finishes is part of the same turn instead of being dropped.

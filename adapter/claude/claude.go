@@ -890,7 +890,7 @@ func (s *Session) Compact(ctx context.Context) (ryn.ControlResult, error) {
 			ryn.WrapError(ryn.ErrProcessExited, ryn.ProviderClaude, "compact", "write /compact failed", err)
 	}
 
-	cCtx, cancel := context.WithTimeout(ctx, compactTimeout)
+	cCtx, cancel := adapter.CompactContext(ctx, compactTimeout)
 	defer cancel()
 
 	sawCompact := false
