@@ -278,7 +278,7 @@ All 4 native adapters draw directly from battle-tested implementations in `~/Wor
 | **Cross-Process Resume** | Yes (`--session <jsonl>`, 30MB rotate) | Yes (`--resume <id>`) | Yes (`thread/resume`) | Yes (`session/resume`, fallback `load`) | Best-effort (`session/load`) |
 | **In-Flight Steer** | Yes (`steer` RPC) | Yes (stdin user frame) | Yes (`turn/steer` + `expectedTurnId`) | Yes (concurrent `session/prompt`) | No |
 | **Abort / Interrupt** | Yes (`abort`) | Yes (`interrupt` control) | Yes (`turn/interrupt`) | Yes (`session/cancel`) | Yes (`session/cancel`) |
-| **Manual Compact** | Yes (`compact` RPC) | Yes (`/compact`) | Yes (`thread/compact/start`) | No (env auto-compact only) | No |
+| **Manual Compact** | Yes (`compact` RPC) | Yes (`/compact`) | Yes (`thread/compact/start`, wait for matching `turn/completed`) | No (env auto-compact only) | No |
 | **Token Usage** | Yes (`get_session_stats`) | Yes (`get_context_usage`) | Yes (`thread/tokenUsage/updated`) | Yes (`usage_update`) | No |
 | **Model / Effort Check** | Strict (`get_state`) | Flag/env | Strict (`thread/turn` + `config.toml`) | Strict (`set_config_option`) | No |
 | **Host Isolation** | Yes | Yes | Yes | Yes | No |

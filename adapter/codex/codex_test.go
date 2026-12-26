@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -122,7 +123,7 @@ func TestHelperCodexServer(t *testing.T) {
 			})
 
 			switch mode {
-			case "normal":
+			case "normal", "compact_wait", "compact_failed", "compact_interrupted", "compact_exit", "compact_early":
 				writeJSON(map[string]any{"jsonrpc": "2.0", "method": "item/reasoning/delta", "params": map[string]any{"threadId": threadID, "delta": "thinking..."}})
 				writeJSON(map[string]any{"jsonrpc": "2.0", "method": "item/started", "params": map[string]any{"threadId": threadID, "turnId": activeTurnID, "item": map[string]any{"id": "cmd-1", "type": "commandExecution", "command": "go test ./..."}}})
 				writeJSON(map[string]any{"jsonrpc": "2.0", "method": "item/completed", "params": map[string]any{"threadId": threadID, "turnId": activeTurnID, "item": map[string]any{"id": "cmd-1", "type": "commandExecution"}}})
@@ -175,7 +176,37 @@ func TestHelperCodexServer(t *testing.T) {
 			writeJSON(map[string]any{"jsonrpc": "2.0", "method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": activeTurnID, "status": status}}})
 
 		case "thread/compact/start":
-			writeJSON(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"ok": true}})
+			notify := func(method, thread, id, status string) {
+				writeJSON(map[string]any{"method": method, "params": map[string]any{
+					"threadId": thread, "turn": map[string]any{"id": id, "status": status},
+				}})
+			}
+			ack := func() { writeJSON(map[string]any{"id": req.ID, "result": map[string]any{}}) }
+			if mode != "compact_early" {
+				ack()
+			}
+			notify("turn/completed", threadID, activeTurnID, "completed")
+			notify("turn/started", threadID, "compact", "inProgress")
+			notify("turn/completed", "other", "compact", "completed")
+			notify("turn/completed", threadID, activeTurnID, "completed")
+			switch mode {
+			case "compact_exit":
+				os.Exit(0)
+			case "compact_wait":
+				continue
+			case "compact_interrupted":
+				notify("turn/completed", threadID, "compact", "interrupted")
+			case "compact_failed":
+				notify("turn/completed", threadID, "compact", "failed")
+			default:
+				writeJSON(map[string]any{"method": "item/completed", "params": map[string]any{
+					"threadId": threadID, "turnId": "compact", "item": map[string]any{"type": "contextCompaction"},
+				}})
+				notify("turn/completed", threadID, "compact", "completed")
+			}
+			if mode == "compact_early" {
+				ack()
+			}
 		}
 	}
 }
@@ -479,5 +510,149 @@ func TestCodexProbe(t *testing.T) {
 	pr := ryn.Probe(context.Background(), ryn.ProviderCodex, exe, "-test.run=^TestHelperCodexServer$", "--")
 	if !pr.Installed || !strings.Contains(pr.Version, "0.99.0-fake") {
 		t.Fatalf("unexpected probe result: %+v", pr)
+	}
+}
+
+func compactSession(t *testing.T, mode string, sink func(ryn.RawFrame)) ryn.Session {
+	t.Helper()
+	cmd, env := codexHelperCmd(t, mode)
+	sess, err := ryn.Open(t.Context(), ryn.Config{
+		Provider: ryn.ProviderCodex, Command: cmd, Env: env,
+		WorkDir: t.TempDir(), Isolation: ryn.Isolated(t.TempDir()), RawFrameSink: sink,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sess.Close() })
+	if _, err := sess.RunTurn(t.Context(), ryn.Turn{Prompt: "seed"}); err != nil {
+		t.Fatal(err)
+	}
+	return sess
+}
+
+func TestCodexQueuesInputUntilCompactTurnEnds(t *testing.T) {
+	// Pause the reader just before dispatching the terminal notification.
+	// The ACK and item/completed have both been delivered at this point.
+	atEnd, release := make(chan struct{}), make(chan struct{})
+	sess := compactSession(t, "normal", func(f ryn.RawFrame) {
+		var ev struct {
+			Method string
+			Params struct {
+				ThreadID string
+				Turn     struct{ ID string }
+			}
+		}
+		if f.Direction == ryn.FrameOut && json.Unmarshal(f.Payload, &ev) == nil &&
+			ev.Method == "turn/completed" && ev.Params.ThreadID == "thr-1" && ev.Params.Turn.ID == "compact" {
+			close(atEnd)
+			<-release
+		}
+	})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := sess.Compact(ctx)
+		done <- err
+	}()
+	select {
+	case <-atEnd:
+	case <-ctx.Done():
+		t.Fatal("missing compact notification")
+	}
+	if res, err := sess.Deliver(ctx, "queued"); err != nil || res.Status != ryn.ControlQueued {
+		t.Fatalf("Deliver during compaction = %+v, %v", res, err)
+	}
+	next := make(chan error, 1)
+	go func() {
+		res, err := sess.RunTurn(ctx, ryn.Turn{Prompt: "next"})
+		if err == nil && res.Text != "echo:queued\n\nnext" {
+			err = fmt.Errorf("unexpected queued turn: %q", res.Text)
+		}
+		next <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("Compact returned before its turn completed: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	if sess.Metrics().CompactCount != 0 {
+		t.Fatal("premature compact metric")
+	}
+	unblock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-next; err != nil {
+		t.Fatal(err)
+	}
+	if sess.Metrics().CompactCount != 1 {
+		t.Fatal("expected exactly one completed compact")
+	}
+}
+
+func TestCodexCompactTerminalStates(t *testing.T) {
+	for _, tc := range []struct {
+		mode string
+		want ryn.ErrorCode
+	}{
+		{"compact_early", ""},
+		{"compact_failed", ryn.ErrProtocolError},
+		{"compact_interrupted", ryn.ErrAborted},
+		{"compact_exit", ryn.ErrProcessExited},
+		{"compact_wait", ryn.ErrTimeout},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			s := compactSession(t, tc.mode, nil)
+			timeout := 5 * time.Second
+			if tc.mode == "compact_wait" {
+				timeout = 150 * time.Millisecond
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), timeout)
+			defer cancel()
+			r, err := s.Compact(ctx)
+			if tc.want == "" {
+				if err != nil || r.Status != ryn.ControlAccepted || s.Metrics().CompactCount != 1 {
+					t.Fatalf("early completion dropped: %+v, %v", r, err)
+				}
+			} else if ryn.CodeOf(err) != tc.want || r.Status != ryn.ControlRejected || s.Metrics().CompactCount != 0 {
+				t.Fatalf("expected %s, got %+v, %v", tc.want, r, err)
+			}
+			if _, err := s.RunTurn(t.Context(), ryn.Turn{Prompt: "after"}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestCodexCompactCancelAndClose(t *testing.T) {
+	for _, action := range []string{"cancel", "close"} {
+		t.Run(action, func(t *testing.T) {
+			started := make(chan struct{})
+			s := compactSession(t, "compact_wait", func(f ryn.RawFrame) {
+				if f.Direction == ryn.FrameOut && strings.Contains(string(f.Payload), `"method":"turn/started"`) {
+					close(started)
+				}
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { _, err := s.Compact(ctx); done <- err }()
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal("compact did not start")
+			}
+			if action == "close" {
+				_ = s.Close()
+			} else {
+				cancel()
+			}
+			if err := <-done; ryn.CodeOf(err) != ryn.ErrAborted || s.Metrics().CompactCount != 0 {
+				t.Fatalf("expected canceled compact, got %v", err)
+			}
+		})
 	}
 }

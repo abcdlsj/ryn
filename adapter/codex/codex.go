@@ -94,6 +94,17 @@ func (f *Factory) Open(ctx context.Context, cfg ryn.Config) (ryn.Session, error)
 	return s, nil
 }
 
+type turnNotification struct {
+	ThreadID string `json:"threadId"`
+	Turn     struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+		Error  *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	} `json:"turn"`
+}
+
 type activeTurn struct {
 	rpc      *rpcProcess
 	threadID string
@@ -399,6 +410,11 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 		return nil, ryn.NewError(ryn.ErrProcessExited, ryn.ProviderCodex, "run_turn", "session is closed")
 	}
 
+	// The caller may have canceled while waiting for compaction to finish.
+	if err := ctx.Err(); err != nil {
+		return nil, classifyRPCError(err, "run_turn")
+	}
+
 	// Reload developerInstructions if system prompt changed.
 	wantHash := session.HashSystemPrompt(turn.SystemPrompt)
 	if s.threadID != "" && s.sysPromptHash != wantHash {
@@ -424,11 +440,7 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 	}
 
 	rp := s.rpc
-	q := newNotifQueue()
-	notifFn := func(method string, params json.RawMessage) {
-		q.push(notifEvent{method: method, params: params})
-	}
-	rp.onNotif.Store(&notifFn)
+	q := rp.subscribe()
 	defer rp.onNotif.Store(nil)
 
 	startParams := map[string]any{
@@ -686,16 +698,7 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 			}
 
 		case "turn/completed":
-			var n struct {
-				ThreadID string `json:"threadId"`
-				Turn     struct {
-					ID     string `json:"id"`
-					Status string `json:"status"`
-					Error  *struct {
-						Message string `json:"message"`
-					} `json:"error"`
-				} `json:"turn"`
-			}
+			var n turnNotification
 			if json.Unmarshal(ne.params, &n) != nil || (n.ThreadID != "" && n.ThreadID != s.threadID) {
 				return
 			}
@@ -868,7 +871,9 @@ func (s *Session) Abort(ctx context.Context) (ryn.ControlResult, error) {
 	return ryn.ControlResult{Status: ryn.ControlAccepted}, nil
 }
 
-// Compact triggers thread compaction via `thread/compact/start`.
+// Compact holds the same lock as RunTurn until the standalone compaction turn
+// ends. The start response is only an acknowledgement, and the compaction item
+// itself can complete before the thread accepts input again.
 func (s *Session) Compact(ctx context.Context) (ryn.ControlResult, error) {
 	if s.isClosed() {
 		return ryn.ControlResult{Status: ryn.ControlRejected, Reason: "session closed"},
@@ -886,18 +891,81 @@ func (s *Session) Compact(ctx context.Context) (ryn.ControlResult, error) {
 			ryn.NewError(ryn.ErrNoActiveTurn, ryn.ProviderCodex, "compact", "no active thread to compact")
 	}
 
+	if err := ctx.Err(); err != nil {
+		return ryn.ControlResult{Status: ryn.ControlRejected, Reason: err.Error()}, classifyRPCError(err, "compact")
+	}
 	cCtx, cancel := adapter.CompactContext(ctx, compactTimeout)
 	defer cancel()
-	_, err := s.rpc.call(cCtx, "thread/compact/start", map[string]any{
-		"threadId": s.threadID,
-	})
+	// Close must also unblock an app-server that never acknowledges the RPC.
+	go func() {
+		select {
+		case <-s.closedCh:
+			cancel()
+		case <-cCtx.Done():
+		}
+	}()
+
+	rp := s.rpc
+	q := rp.subscribe()
+	defer rp.onNotif.Store(nil)
+	_, err := rp.call(cCtx, "thread/compact/start", map[string]any{"threadId": s.threadID})
 	if err != nil {
-		return ryn.ControlResult{Status: ryn.ControlRejected, Reason: ryn.RedactText(err.Error())},
-			classifyRPCError(err, "thread/compact/start")
+		err = classifyRPCError(err, "thread/compact/start")
+	} else {
+		err = waitCompactTurn(cCtx, rp, q, s.threadID)
+	}
+	if err != nil {
+		// If the result is unknown, do not let the next input race a still
+		// active compact. Keep the persisted thread for resume.
+		if cCtx.Err() != nil || rp.exited() {
+			s.stopLocked(0)
+		}
+		return ryn.ControlResult{Status: ryn.ControlRejected, Reason: ryn.RedactText(err.Error())}, err
 	}
 	s.guardrails.ResetContext()
 	s.metrics.RecordCompact()
 	return ryn.ControlResult{Status: ryn.ControlAccepted}, nil
+}
+
+func waitCompactTurn(ctx context.Context, rp *rpcProcess, q *notifQueue, threadID string) error {
+	// The start response is empty. Bind to this thread's new turn and ignore
+	// late completions from an earlier turn and events on other threads.
+	var turnID string
+	for {
+		for _, ev := range q.drain() {
+			if ev.method != "turn/started" && ev.method != "turn/completed" {
+				continue
+			}
+			var n turnNotification
+			if json.Unmarshal(ev.params, &n) != nil || n.ThreadID != threadID {
+				continue
+			}
+			if turnID == "" && ev.method == "turn/started" {
+				turnID = n.Turn.ID
+			}
+			if ev.method == "turn/completed" && turnID != "" && n.Turn.ID == turnID {
+				switch n.Turn.Status {
+				case "completed":
+					return nil
+				case "interrupted":
+					return ryn.NewError(ryn.ErrAborted, ryn.ProviderCodex, "compact", "compaction interrupted")
+				default:
+					msg := "codex compaction failed"
+					if n.Turn.Error != nil && n.Turn.Error.Message != "" {
+						msg = n.Turn.Error.Message
+					}
+					return ryn.NewError(classifyErrorMessage(msg), ryn.ProviderCodex, "compact", ryn.RedactText(msg))
+				}
+			}
+		}
+		select {
+		case <-q.signal:
+		case <-ctx.Done():
+			return classifyRPCError(ctx.Err(), "compact")
+		case <-rp.done:
+			return ryn.NewError(ryn.ErrProcessExited, ryn.ProviderCodex, "compact", "codex exited during compaction")
+		}
+	}
 }
 
 // Reset tears down the current thread/process and deletes any persisted session record.
@@ -1076,6 +1144,17 @@ func newRPCProcess(p *proc.Process, onFrame func(ryn.RawFrameDirection, []byte))
 	go rp.readStderrLoop(p.Stderr())
 	go rp.readStdoutLoop(p.Stdout())
 	return rp
+}
+
+// subscribe installs the notification sink before an RPC can emit events. The
+// caller holds Session.mu for the operation and clears onNotif on return.
+func (rp *rpcProcess) subscribe() *notifQueue {
+	q := newNotifQueue()
+	notifFn := func(method string, params json.RawMessage) {
+		q.push(notifEvent{method: method, params: params})
+	}
+	rp.onNotif.Store(&notifFn)
+	return q
 }
 
 func (rp *rpcProcess) exited() bool {
