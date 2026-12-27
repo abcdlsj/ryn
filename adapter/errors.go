@@ -27,6 +27,7 @@ func ClassifyUpstreamError(msg string) ryn.ErrorCode {
 		"insufficient balance",
 		"insufficient_balance",
 		"quota",
+		"额度",
 		"billing",
 		"rate limit",
 		"rate_limit",

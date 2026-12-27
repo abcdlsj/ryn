@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/abcdlsj/ryn"
-	_ "github.com/abcdlsj/ryn/adapter/codex"
+	codexadapter "github.com/abcdlsj/ryn/adapter/codex"
 	"github.com/abcdlsj/ryn/recorder"
 	"github.com/abcdlsj/ryn/session"
 	ryntest "github.com/abcdlsj/ryn/testing"
@@ -123,7 +123,7 @@ func TestHelperCodexServer(t *testing.T) {
 			})
 
 			switch mode {
-			case "normal", "compact_wait", "compact_failed", "compact_interrupted", "compact_exit", "compact_early":
+			case "normal", "compact_wait", "compact_failed", "compact_interrupted", "compact_exit", "compact_early", "compact_retry_403", "compact_retry_403_no_interrupt":
 				writeJSON(map[string]any{"jsonrpc": "2.0", "method": "item/reasoning/delta", "params": map[string]any{"threadId": threadID, "delta": "thinking..."}})
 				writeJSON(map[string]any{"jsonrpc": "2.0", "method": "item/started", "params": map[string]any{"threadId": threadID, "turnId": activeTurnID, "item": map[string]any{"id": "cmd-1", "type": "commandExecution", "command": "go test ./..."}}})
 				writeJSON(map[string]any{"jsonrpc": "2.0", "method": "item/completed", "params": map[string]any{"threadId": threadID, "turnId": activeTurnID, "item": map[string]any{"id": "cmd-1", "type": "commandExecution"}}})
@@ -138,6 +138,100 @@ func TestHelperCodexServer(t *testing.T) {
 					},
 				}})
 				writeJSON(map[string]any{"jsonrpc": "2.0", "method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": activeTurnID, "status": "completed"}}})
+
+			case "retry_403":
+				if turnSeq == 1 {
+					writeJSON(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "error",
+						"params": map[string]any{
+							"threadId":  threadID,
+							"turnId":    activeTurnID,
+							"willRetry": true,
+							"error": map[string]any{
+								"message":           "Reconnecting... 1/5",
+								"codexErrorInfo":    map[string]any{"responseStreamDisconnected": map[string]any{"httpStatusCode": 403}},
+								"additionalDetails": "unexpected status 403 Forbidden: 个人本周额度已用尽(额度: $2500.00, 已用: $2500.34), url: https://api.example.test/responses",
+							},
+						},
+					})
+					// Simulate sleeping on Retry-After until turn/interrupt arrives.
+				} else {
+					writeJSON(map[string]any{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": map[string]any{"threadId": threadID, "delta": "recovered:" + prompt}})
+					writeJSON(map[string]any{"jsonrpc": "2.0", "method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": activeTurnID, "status": "completed"}}})
+				}
+
+			case "retry_usage_limit":
+				writeJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "error",
+					"params": map[string]any{
+						"threadId":  threadID,
+						"turnId":    activeTurnID,
+						"willRetry": true,
+						"error": map[string]any{
+							"message":           "Reconnecting... 1/5",
+							"codexErrorInfo":    "usageLimitExceeded",
+							"additionalDetails": "usage limit exceeded",
+						},
+					},
+				})
+
+			case "retry_502_recover":
+				writeJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "error",
+					"params": map[string]any{
+						"threadId":  threadID,
+						"turnId":    activeTurnID,
+						"willRetry": true,
+						"error": map[string]any{
+							"message":           "Reconnecting... 1/5",
+							"codexErrorInfo":    map[string]any{"responseStreamDisconnected": map[string]any{"httpStatusCode": 502}},
+							"additionalDetails": "unexpected status 502 Bad Gateway",
+						},
+					},
+				})
+				time.Sleep(20 * time.Millisecond)
+				writeJSON(map[string]any{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": map[string]any{"threadId": threadID, "delta": "ok:" + prompt}})
+				writeJSON(map[string]any{"jsonrpc": "2.0", "method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": activeTurnID, "status": "completed"}}})
+
+			case "retry_429_stuck":
+				writeJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "error",
+					"params": map[string]any{
+						"threadId":  threadID,
+						"turnId":    activeTurnID,
+						"willRetry": true,
+						"error": map[string]any{
+							"message":           "Reconnecting... 1/5",
+							"codexErrorInfo":    map[string]any{"responseStreamDisconnected": map[string]any{"httpStatusCode": 429}},
+							"additionalDetails": "unexpected status 429 Too Many Requests: rate limit exceeded",
+						},
+					},
+				})
+
+			case "retry_403_no_interrupt":
+				if prompt == "recover" {
+					writeJSON(map[string]any{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": map[string]any{"threadId": threadID, "delta": "fresh:" + prompt}})
+					writeJSON(map[string]any{"jsonrpc": "2.0", "method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": activeTurnID, "status": "completed"}}})
+				} else {
+					writeJSON(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "error",
+						"params": map[string]any{
+							"threadId":  threadID,
+							"turnId":    activeTurnID,
+							"willRetry": true,
+							"error": map[string]any{
+								"message":           "Reconnecting... 1/5",
+								"codexErrorInfo":    map[string]any{"responseStreamDisconnected": map[string]any{"httpStatusCode": 403}},
+								"additionalDetails": "unexpected status 403 Forbidden: quota exhausted",
+							},
+						},
+					})
+				}
 
 			case "wait_steer_abort":
 				writeJSON(map[string]any{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": map[string]any{"threadId": threadID, "delta": "started"}})
@@ -168,12 +262,23 @@ func TestHelperCodexServer(t *testing.T) {
 			}
 
 		case "turn/interrupt":
+			var p struct {
+				TurnID string `json:"turnId"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
 			writeJSON(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"ok": true}})
+			if mode == "retry_403_no_interrupt" || mode == "compact_retry_403_no_interrupt" {
+				continue
+			}
 			status := "interrupted"
 			if steered && mode == "wait_steer_abort" {
 				status = "interrupted"
 			}
-			writeJSON(map[string]any{"jsonrpc": "2.0", "method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": activeTurnID, "status": status}}})
+			tID := p.TurnID
+			if tID == "" {
+				tID = activeTurnID
+			}
+			writeJSON(map[string]any{"jsonrpc": "2.0", "method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": tID, "status": status}}})
 
 		case "thread/compact/start":
 			notify := func(method, thread, id, status string) {
@@ -193,6 +298,22 @@ func TestHelperCodexServer(t *testing.T) {
 			case "compact_exit":
 				os.Exit(0)
 			case "compact_wait":
+				continue
+			case "compact_retry_403", "compact_retry_403_no_interrupt":
+				writeJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "error",
+					"params": map[string]any{
+						"threadId":  threadID,
+						"turnId":    "compact",
+						"willRetry": true,
+						"error": map[string]any{
+							"message":           "Reconnecting... 1/5",
+							"codexErrorInfo":    map[string]any{"responseStreamDisconnected": map[string]any{"httpStatusCode": 403}},
+							"additionalDetails": "unexpected status 403 Forbidden: 个人本周额度已用尽",
+						},
+					},
+				})
 				continue
 			case "compact_interrupted":
 				notify("turn/completed", threadID, "compact", "interrupted")
@@ -655,4 +776,190 @@ func TestCodexCompactCancelAndClose(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCodexAbortsNonRetryableWillRetryErrors(t *testing.T) {
+	t.Run("403_quota_aborts_immediately_and_session_recovers", func(t *testing.T) {
+		cmd, env := codexHelperCmd(t, "retry_403")
+		sess, err := ryn.Open(t.Context(), ryn.Config{
+			Provider:  ryn.ProviderCodex,
+			Command:   cmd,
+			Env:       env,
+			WorkDir:   t.TempDir(),
+			Isolation: ryn.Isolated(t.TempDir()),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+
+		var errEvents []ryn.Event
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		res, err := sess.RunTurn(ctx, ryn.Turn{
+			Prompt: "first",
+			OnEvent: func(ev ryn.Event) {
+				if ev.Type == ryn.EventError {
+					errEvents = append(errEvents, ev)
+				}
+			},
+		})
+		if !ryn.IsCode(err, ryn.ErrAuthOrUpstream) {
+			t.Fatalf("expected ErrAuthOrUpstream, got err=%v", err)
+		}
+		if res == nil || res.StopReason != ryn.StopReasonError {
+			t.Fatalf("expected StopReasonError, got %+v", res)
+		}
+		if !strings.Contains(err.Error(), "403 Forbidden") || !strings.Contains(err.Error(), "个人本周额度已用尽") {
+			t.Fatalf("expected additionalDetails in error, got %q", err.Error())
+		}
+		if len(errEvents) != 1 || !strings.Contains(errEvents[0].Message, "403 Forbidden") {
+			t.Fatalf("expected 1 EventError with 403 details, got %+v", errEvents)
+		}
+
+		// Session remains usable after clean turn/interrupt.
+		res2, err := sess.RunTurn(ctx, ryn.Turn{Prompt: "second"})
+		if err != nil {
+			t.Fatalf("expected second turn to succeed after interrupt, got %v", err)
+		}
+		if res2.Text != "recovered:second" {
+			t.Fatalf("unexpected second turn text: %q", res2.Text)
+		}
+	})
+
+	t.Run("usage_limit_string_info_aborts", func(t *testing.T) {
+		cmd, env := codexHelperCmd(t, "retry_usage_limit")
+		sess, err := ryn.Open(t.Context(), ryn.Config{
+			Provider:  ryn.ProviderCodex,
+			Command:   cmd,
+			Env:       env,
+			WorkDir:   t.TempDir(),
+			Isolation: ryn.Isolated(t.TempDir()),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		res, err := sess.RunTurn(ctx, ryn.Turn{Prompt: "hi"})
+		if !ryn.IsCode(err, ryn.ErrAuthOrUpstream) || res.StopReason != ryn.StopReasonError {
+			t.Fatalf("expected ErrAuthOrUpstream + StopReasonError, got res=%+v err=%v", res, err)
+		}
+		if !strings.Contains(err.Error(), "usage limit exceeded") {
+			t.Fatalf("expected details in error, got %q", err.Error())
+		}
+	})
+
+	t.Run("transient_502_recovers_without_abort", func(t *testing.T) {
+		cmd, env := codexHelperCmd(t, "retry_502_recover")
+		sess, err := ryn.Open(t.Context(), ryn.Config{
+			Provider:  ryn.ProviderCodex,
+			Command:   cmd,
+			Env:       env,
+			WorkDir:   t.TempDir(),
+			Isolation: ryn.Isolated(t.TempDir()),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		res, err := sess.RunTurn(ctx, ryn.Turn{Prompt: "hello"})
+		if err != nil {
+			t.Fatalf("expected 502 retry to recover, got %v", err)
+		}
+		if res.StopReason != ryn.StopReasonEndTurn || res.Text != "ok:hello" {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		if sess.Metrics().RetryCount < 1 {
+			t.Fatalf("expected RetryCount >= 1, got %d", sess.Metrics().RetryCount)
+		}
+	})
+
+	t.Run("stuck_429_hits_retry_wait_timeout", func(t *testing.T) {
+		restore := codexadapter.SetTimeoutsForTest(80*time.Millisecond, 2*time.Second)
+		defer restore()
+
+		cmd, env := codexHelperCmd(t, "retry_429_stuck")
+		sess, err := ryn.Open(t.Context(), ryn.Config{
+			Provider:  ryn.ProviderCodex,
+			Command:   cmd,
+			Env:       env,
+			WorkDir:   t.TempDir(),
+			Isolation: ryn.Isolated(t.TempDir()),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		res, err := sess.RunTurn(ctx, ryn.Turn{Prompt: "rate-limited"})
+		if !ryn.IsCode(err, ryn.ErrAuthOrUpstream) || res.StopReason != ryn.StopReasonError {
+			t.Fatalf("expected ErrAuthOrUpstream after retryWaitTimeout, got res=%+v err=%v", res, err)
+		}
+		if !strings.Contains(err.Error(), "429 Too Many Requests") {
+			t.Fatalf("expected 429 details, got %q", err.Error())
+		}
+	})
+
+	t.Run("wedged_interrupt_stops_process_and_recovers", func(t *testing.T) {
+		restore := codexadapter.SetTimeoutsForTest(2*time.Minute, 100*time.Millisecond)
+		defer restore()
+
+		cmd, env := codexHelperCmd(t, "retry_403_no_interrupt")
+		sess, err := ryn.Open(t.Context(), ryn.Config{
+			Provider:  ryn.ProviderCodex,
+			Command:   cmd,
+			Env:       env,
+			WorkDir:   t.TempDir(),
+			Isolation: ryn.Isolated(t.TempDir()),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		res, err := sess.RunTurn(ctx, ryn.Turn{Prompt: "wedge"})
+		if !ryn.IsCode(err, ryn.ErrAuthOrUpstream) || res.StopReason != ryn.StopReasonError {
+			t.Fatalf("expected ErrAuthOrUpstream on interrupt timeout, got res=%+v err=%v", res, err)
+		}
+
+		// Next turn spawns a fresh subprocess and succeeds.
+		res2, err := sess.RunTurn(ctx, ryn.Turn{Prompt: "recover"})
+		if err != nil || res2.Text != "fresh:recover" {
+			t.Fatalf("expected recovery on next turn, got res=%+v err=%v", res2, err)
+		}
+	})
+
+	t.Run("compact_403_aborts_immediately", func(t *testing.T) {
+		for _, mode := range []string{"compact_retry_403", "compact_retry_403_no_interrupt"} {
+			t.Run(mode, func(t *testing.T) {
+				if mode == "compact_retry_403_no_interrupt" {
+					restore := codexadapter.SetTimeoutsForTest(2*time.Minute, 100*time.Millisecond)
+					defer restore()
+				}
+				s := compactSession(t, mode, nil)
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				r, err := s.Compact(ctx)
+				if !ryn.IsCode(err, ryn.ErrAuthOrUpstream) || r.Status != ryn.ControlRejected {
+					t.Fatalf("expected ErrAuthOrUpstream + rejected, got r=%+v err=%v", r, err)
+				}
+				if !strings.Contains(err.Error(), "403 Forbidden") {
+					t.Fatalf("expected 403 details, got %q", err.Error())
+				}
+				if _, err := s.RunTurn(ctx, ryn.Turn{Prompt: "after"}); err != nil {
+					t.Fatalf("expected session usable after failed compact: %v", err)
+				}
+			})
+		}
+	})
 }

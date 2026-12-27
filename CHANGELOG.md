@@ -2,6 +2,14 @@
 
 All notable changes to `ryn` are documented in this file.
 
+## v0.2.6 - 2026-12-27
+
+Fixes two `codex` adapter lifecycle issues: turns no longer hang when Codex enters a multi-hour retry backoff on terminal auth/quota errors (`401`/`402`/`403` or long `Retry-After`), and `Compact` now waits for the compaction turn to finish before accepting new input.
+
+### Fixed
+- **Codex retry backoff & error details (`adapter/codex`, `adapter`)**: Parse `additionalDetails` and structured `codexErrorInfo` on `error` and `turn/completed` notifications. When Codex reports `willRetry: true` for a non-retryable upstream failure (HTTP `400`/`401`/`402`/`403`/`404`/`422`, quota/spend/usage-limit/auth/policy errors), immediately interrupt the turn and surface the underlying upstream error as `StopReasonError` instead of waiting on Codex's retry timer. Also cap silent retry wait time (`2m`) on retryable errors such as `429`/`503` with multi-hour `Retry-After` headers.
+- **Codex compaction turn queuing (`adapter/codex`)**: Hold the session lock in `Compact` until the standalone compaction turn completes so subsequent `RunTurn`/`Deliver` calls queue cleanly instead of racing an active compaction.
+
 ## v0.2.5 - 2026-12-22
 
 `Compact` on the `claude`, `codex`, and `pi` adapters now honors a caller deadline longer than the 60s default, so callers can compact a large context without it timing out.

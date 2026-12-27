@@ -31,6 +31,8 @@ func TestClassifyUpstreamError(t *testing.T) {
 		"terminated: Body Timeout Error (UND_ERR_BODY_TIMEOUT)",
 		"Connection error.: write EPIPE",
 		"gemini-4-neon is currently experiencing high demand, spikes in demand are usually temporary. Please try again later.",
+		"unexpected status 403 Forbidden: 个人本周额度已用尽(额度: $2500.00, 已用: $2500.34)",
+		"个人本周额度已用尽",
 	}
 	for _, msg := range authCases {
 		if got := adapter.ClassifyUpstreamError(msg); got != ryn.ErrAuthOrUpstream {

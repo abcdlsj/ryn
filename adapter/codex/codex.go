@@ -4,6 +4,7 @@ package codex
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,10 +27,21 @@ const (
 	defaultBin        = "codex"
 	rpcTimeout        = 30 * time.Second
 	steerTimeout      = 15 * time.Second
-	interruptTimeout  = 5 * time.Second
 	compactTimeout    = 60 * time.Second
 	defaultGraceClose = 2 * time.Second
 	stderrTailLimit   = 2048
+)
+
+var (
+	// interruptTimeout bounds how long turn/interrupt waits for a turn to
+	// settle before tearing down the subprocess. Overridable in tests.
+	interruptTimeout = 5 * time.Second
+
+	// retryWaitTimeout bounds how long RunTurn/Compact waits after a retryable
+	// `error` notification (willRetry=true) without any further turn progress
+	// before interrupting the turn and surfacing the error (e.g. a multi-hour
+	// Retry-After on 429/503). Overridable in tests.
+	retryWaitTimeout = 2 * time.Minute
 )
 
 var sessionSeq atomic.Uint64
@@ -94,14 +106,30 @@ func (f *Factory) Open(ctx context.Context, cfg ryn.Config) (ryn.Session, error)
 	return s, nil
 }
 
+type codexTurnError struct {
+	Message           string          `json:"message"`
+	AdditionalDetails string          `json:"additionalDetails"`
+	CodexErrorInfo    json.RawMessage `json:"codexErrorInfo"`
+}
+
+type codexErrorNotification struct {
+	ThreadID  string         `json:"threadId"`
+	TurnID    string         `json:"turnId"`
+	WillRetry bool           `json:"willRetry"`
+	Error     codexTurnError `json:"error"`
+}
+
+type codexRetryState struct {
+	code ryn.ErrorCode
+	msg  string
+}
+
 type turnNotification struct {
 	ThreadID string `json:"threadId"`
 	Turn     struct {
-		ID     string `json:"id"`
-		Status string `json:"status"`
-		Error  *struct {
-			Message string `json:"message"`
-		} `json:"error"`
+		ID     string          `json:"id"`
+		Status string          `json:"status"`
+		Error  *codexTurnError `json:"error"`
 	} `json:"turn"`
 }
 
@@ -496,19 +524,41 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 	}
 
 	var (
-		textBuf       strings.Builder
-		reasoningBuf  strings.Builder
-		sawTextDelta  bool
-		turnUsage     ryn.Usage
-		toolStarts    = make(map[string]time.Time)
-		toolNames     = make(map[string]string)
-		budgetTripped bool
-		budgetMsg     string
-		lastErrMsg    string
-		done          bool
-		turnStatus    string
-		turnErrMsg    string
+		textBuf        strings.Builder
+		reasoningBuf   strings.Builder
+		sawTextDelta   bool
+		turnUsage      ryn.Usage
+		toolStarts     = make(map[string]time.Time)
+		toolNames      = make(map[string]string)
+		budgetTripped  bool
+		budgetMsg      string
+		lastErrMsg     string
+		lastErrCode    ryn.ErrorCode
+		done           bool
+		turnStatus     string
+		turnErrMsg     string
+		turnErrCode    ryn.ErrorCode
+		pendingRetry   *codexRetryState
+		retryTimer     *time.Timer
+		retryTimeoutCh <-chan time.Time
+		abortErr       error
+		abortTimer     *time.Timer
+		abortTimeoutCh <-chan time.Time
 	)
+	clearPendingRetry := func() {
+		pendingRetry = nil
+		if retryTimer != nil {
+			retryTimer.Stop()
+			retryTimer = nil
+		}
+		retryTimeoutCh = nil
+	}
+	defer func() {
+		clearPendingRetry()
+		if abortTimer != nil {
+			abortTimer.Stop()
+		}
+	}()
 
 	emit := func(ev ryn.Event) {
 		ev.Seq = s.nextSeq()
@@ -539,6 +589,33 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 		Type:      ryn.EventTurnStarted,
 	})
 
+	abortRetryTurn := func(code ryn.ErrorCode, msg string) {
+		if abortErr != nil {
+			return
+		}
+		clearPendingRetry()
+		if msg == "" {
+			msg = "codex upstream retry aborted"
+		}
+		redacted := ryn.RedactText(msg)
+		abortErr = ryn.NewError(code, ryn.ProviderCodex, "run_turn", redacted)
+		emit(ryn.Event{
+			Type:      ryn.EventError,
+			ErrorCode: code,
+			Message:   redacted,
+		})
+		abortTimer = time.NewTimer(interruptTimeout)
+		abortTimeoutCh = abortTimer.C
+		go func(tid, tuid string) {
+			iCtx, cancel := context.WithTimeout(context.Background(), interruptTimeout)
+			defer cancel()
+			_, _ = rp.call(iCtx, "turn/interrupt", map[string]any{
+				"threadId": tid,
+				"turnId":   tuid,
+			})
+		}(s.threadID, turnID)
+	}
+
 	handleNotif := func(ne notifEvent) {
 		switch ne.method {
 		case "item/agentMessage/delta":
@@ -549,6 +626,7 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 			if json.Unmarshal(ne.params, &n) != nil || (n.ThreadID != "" && n.ThreadID != s.threadID) {
 				return
 			}
+			clearPendingRetry()
 			if n.Delta != "" {
 				sawTextDelta = true
 				textBuf.WriteString(n.Delta)
@@ -563,6 +641,7 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 			if json.Unmarshal(ne.params, &n) != nil || (n.ThreadID != "" && n.ThreadID != s.threadID) {
 				return
 			}
+			clearPendingRetry()
 			if n.Delta != "" {
 				reasoningBuf.WriteString(n.Delta)
 				emit(ryn.Event{Type: ryn.EventReasoningDelta, Text: n.Delta})
@@ -583,6 +662,7 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 			if json.Unmarshal(ne.params, &n) != nil || (n.ThreadID != "" && n.ThreadID != s.threadID) {
 				return
 			}
+			clearPendingRetry()
 			if toolName, ok := mapToolItem(n.Item.Type); ok {
 				if ne.method == "item/started" {
 					if sig := s.guardrails.OnToolCall(); sig != nil && sig.Abort && !budgetTripped {
@@ -655,6 +735,7 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 			if json.Unmarshal(ne.params, &n) != nil || (n.ThreadID != "" && n.ThreadID != s.threadID) {
 				return
 			}
+			clearPendingRetry()
 			u := ryn.Usage{
 				InputTokens:         n.TokenUsage.Last.InputTokens,
 				CachedInputTokens:   n.TokenUsage.Last.CachedInputTokens,
@@ -676,25 +757,44 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 			}
 
 		case "error":
-			var n struct {
-				ThreadID  string `json:"threadId"`
-				WillRetry bool   `json:"willRetry"`
-				Error     struct {
-					Message string `json:"message"`
-				} `json:"error"`
-			}
+			var n codexErrorNotification
 			if json.Unmarshal(ne.params, &n) != nil || (n.ThreadID != "" && n.ThreadID != s.threadID) {
 				return
 			}
+			if n.TurnID != "" && n.TurnID != turnID {
+				return
+			}
+			msg := formatTurnError(n.Error)
+			kind, httpStatus := parseCodexErrorInfo(n.Error.CodexErrorInfo)
+			errCode := classifyCodexError(kind, httpStatus, msg)
 			if n.WillRetry {
 				s.metrics.RecordRetry()
-			} else if n.Error.Message != "" {
-				lastErrMsg = n.Error.Message
-				emit(ryn.Event{
-					Type:      ryn.EventError,
-					ErrorCode: classifyErrorMessage(n.Error.Message),
-					Message:   ryn.RedactText(n.Error.Message),
-				})
+				if isNonRetryableCodexError(kind, httpStatus, msg) {
+					abortRetryTurn(errCode, msg)
+					return
+				}
+				if abortErr != nil {
+					return
+				}
+				pendingRetry = &codexRetryState{code: errCode, msg: msg}
+				if retryWaitTimeout > 0 {
+					if retryTimer != nil {
+						retryTimer.Stop()
+					}
+					retryTimer = time.NewTimer(retryWaitTimeout)
+					retryTimeoutCh = retryTimer.C
+				}
+			} else {
+				clearPendingRetry()
+				if msg != "" {
+					lastErrMsg = msg
+					lastErrCode = errCode
+					emit(ryn.Event{
+						Type:      ryn.EventError,
+						ErrorCode: errCode,
+						Message:   ryn.RedactText(msg),
+					})
+				}
 			}
 
 		case "turn/completed":
@@ -705,10 +805,15 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 			if n.Turn.ID != "" && n.Turn.ID != turnID {
 				return
 			}
+			clearPendingRetry()
 			done = true
 			turnStatus = n.Turn.Status
-			if n.Turn.Error != nil && n.Turn.Error.Message != "" {
-				turnErrMsg = n.Turn.Error.Message
+			if n.Turn.Error != nil {
+				if msg := formatTurnError(*n.Turn.Error); msg != "" {
+					turnErrMsg = msg
+					kind, httpStatus := parseCodexErrorInfo(n.Turn.Error.CodexErrorInfo)
+					turnErrCode = classifyCodexError(kind, httpStatus, msg)
+				}
 			}
 		}
 	}
@@ -728,6 +833,15 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 		}
 		select {
 		case <-q.signal:
+		case <-retryTimeoutCh:
+			if pendingRetry != nil {
+				abortRetryTurn(pendingRetry.code, pendingRetry.msg)
+			}
+		case <-abortTimeoutCh:
+			s.stopLocked(0)
+			stopReason = ryn.StopReasonError
+			runErr = abortErr
+			done = true
 		case <-ctx.Done():
 			iCtx, cancel := context.WithTimeout(context.Background(), interruptTimeout)
 			_, _ = rp.call(iCtx, "turn/interrupt", map[string]any{
@@ -746,13 +860,20 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 		case <-rp.done:
 			s.stopLocked(0)
 			stopReason = ryn.StopReasonError
-			runErr = s.wrapStartError("codex process exited during turn", rp.readErr, rp)
+			if abortErr != nil {
+				runErr = abortErr
+			} else {
+				runErr = s.wrapStartError("codex process exited during turn", rp.readErr, rp)
+			}
 			done = true
 		}
 	}
 
 	if runErr == nil {
 		switch {
+		case abortErr != nil:
+			stopReason = ryn.StopReasonError
+			runErr = abortErr
 		case budgetTripped:
 			stopReason = ryn.StopReasonBudgetExceeded
 			runErr = ryn.NewError(ryn.ErrBudgetExceeded, ryn.ProviderCodex, "run_turn", budgetMsg)
@@ -764,13 +885,18 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 		default:
 			stopReason = ryn.StopReasonError
 			msg := turnErrMsg
+			code := turnErrCode
 			if msg == "" {
 				msg = lastErrMsg
+				code = lastErrCode
 			}
 			if msg == "" {
 				msg = "codex turn failed with status " + turnStatus
 			}
-			runErr = ryn.NewError(classifyErrorMessage(msg), ryn.ProviderCodex, "run_turn", msg)
+			if code == "" {
+				code = classifyErrorMessage(msg)
+			}
+			runErr = ryn.NewError(code, ryn.ProviderCodex, "run_turn", ryn.RedactText(msg))
 		}
 	}
 
@@ -908,16 +1034,17 @@ func (s *Session) Compact(ctx context.Context) (ryn.ControlResult, error) {
 	rp := s.rpc
 	q := rp.subscribe()
 	defer rp.onNotif.Store(nil)
+	var needStop bool
 	_, err := rp.call(cCtx, "thread/compact/start", map[string]any{"threadId": s.threadID})
 	if err != nil {
 		err = classifyRPCError(err, "thread/compact/start")
 	} else {
-		err = waitCompactTurn(cCtx, rp, q, s.threadID)
+		err, needStop = waitCompactTurn(cCtx, rp, q, s.threadID)
 	}
 	if err != nil {
 		// If the result is unknown, do not let the next input race a still
 		// active compact. Keep the persisted thread for resume.
-		if cCtx.Err() != nil || rp.exited() {
+		if needStop || cCtx.Err() != nil || rp.exited() {
 			s.stopLocked(0)
 		}
 		return ryn.ControlResult{Status: ryn.ControlRejected, Reason: ryn.RedactText(err.Error())}, err
@@ -927,12 +1054,105 @@ func (s *Session) Compact(ctx context.Context) (ryn.ControlResult, error) {
 	return ryn.ControlResult{Status: ryn.ControlAccepted}, nil
 }
 
-func waitCompactTurn(ctx context.Context, rp *rpcProcess, q *notifQueue, threadID string) error {
+func waitCompactTurn(ctx context.Context, rp *rpcProcess, q *notifQueue, threadID string) (error, bool) {
 	// The start response is empty. Bind to this thread's new turn and ignore
 	// late completions from an earlier turn and events on other threads.
-	var turnID string
+	var (
+		turnID         string
+		pendingRetry   *codexRetryState
+		retryTimer     *time.Timer
+		retryTimeoutCh <-chan time.Time
+		abortErr       error
+		abortTimer     *time.Timer
+		abortTimeoutCh <-chan time.Time
+	)
+	clearPendingRetry := func() {
+		pendingRetry = nil
+		if retryTimer != nil {
+			retryTimer.Stop()
+			retryTimer = nil
+		}
+		retryTimeoutCh = nil
+	}
+	defer func() {
+		clearPendingRetry()
+		if abortTimer != nil {
+			abortTimer.Stop()
+		}
+	}()
+	abortCompact := func(code ryn.ErrorCode, msg string) bool {
+		if abortErr != nil {
+			return false
+		}
+		clearPendingRetry()
+		if msg == "" {
+			msg = "codex compaction retry aborted"
+		}
+		abortErr = ryn.NewError(code, ryn.ProviderCodex, "compact", ryn.RedactText(msg))
+		if turnID == "" {
+			return true
+		}
+		abortTimer = time.NewTimer(interruptTimeout)
+		abortTimeoutCh = abortTimer.C
+		go func(tid, tuid string) {
+			iCtx, cancel := context.WithTimeout(context.Background(), interruptTimeout)
+			defer cancel()
+			_, _ = rp.call(iCtx, "turn/interrupt", map[string]any{
+				"threadId": tid,
+				"turnId":   tuid,
+			})
+		}(threadID, turnID)
+		return false
+	}
 	for {
 		for _, ev := range q.drain() {
+			if ev.method == "error" {
+				var n codexErrorNotification
+				if json.Unmarshal(ev.params, &n) != nil || n.ThreadID != threadID {
+					continue
+				}
+				if turnID == "" && n.TurnID != "" {
+					turnID = n.TurnID
+				}
+				if turnID != "" && n.TurnID != "" && n.TurnID != turnID {
+					continue
+				}
+				msg := formatTurnError(n.Error)
+				kind, httpStatus := parseCodexErrorInfo(n.Error.CodexErrorInfo)
+				code := classifyCodexError(kind, httpStatus, msg)
+				if n.WillRetry {
+					if isNonRetryableCodexError(kind, httpStatus, msg) {
+						if abortCompact(code, msg) {
+							return abortErr, true
+						}
+						continue
+					}
+					if abortErr != nil {
+						continue
+					}
+					pendingRetry = &codexRetryState{code: code, msg: msg}
+					if retryWaitTimeout > 0 {
+						if retryTimer != nil {
+							retryTimer.Stop()
+						}
+						retryTimer = time.NewTimer(retryWaitTimeout)
+						retryTimeoutCh = retryTimer.C
+					}
+				} else {
+					clearPendingRetry()
+				}
+				continue
+			}
+			if ev.method == "item/started" || ev.method == "item/completed" {
+				var n struct {
+					ThreadID string `json:"threadId"`
+					TurnID   string `json:"turnId"`
+				}
+				if json.Unmarshal(ev.params, &n) == nil && n.ThreadID == threadID && (turnID == "" || n.TurnID == "" || n.TurnID == turnID) {
+					clearPendingRetry()
+				}
+				continue
+			}
 			if ev.method != "turn/started" && ev.method != "turn/completed" {
 				continue
 			}
@@ -944,26 +1164,49 @@ func waitCompactTurn(ctx context.Context, rp *rpcProcess, q *notifQueue, threadI
 				turnID = n.Turn.ID
 			}
 			if ev.method == "turn/completed" && turnID != "" && n.Turn.ID == turnID {
+				clearPendingRetry()
+				if abortErr != nil {
+					return abortErr, false
+				}
 				switch n.Turn.Status {
 				case "completed":
-					return nil
+					return nil, false
 				case "interrupted":
-					return ryn.NewError(ryn.ErrAborted, ryn.ProviderCodex, "compact", "compaction interrupted")
+					return ryn.NewError(ryn.ErrAborted, ryn.ProviderCodex, "compact", "compaction interrupted"), false
 				default:
 					msg := "codex compaction failed"
-					if n.Turn.Error != nil && n.Turn.Error.Message != "" {
-						msg = n.Turn.Error.Message
+					code := ryn.ErrorCode("")
+					if n.Turn.Error != nil {
+						if formatted := formatTurnError(*n.Turn.Error); formatted != "" {
+							msg = formatted
+							kind, httpStatus := parseCodexErrorInfo(n.Turn.Error.CodexErrorInfo)
+							code = classifyCodexError(kind, httpStatus, msg)
+						}
 					}
-					return ryn.NewError(classifyErrorMessage(msg), ryn.ProviderCodex, "compact", ryn.RedactText(msg))
+					if code == "" {
+						code = classifyErrorMessage(msg)
+					}
+					return ryn.NewError(code, ryn.ProviderCodex, "compact", ryn.RedactText(msg)), false
 				}
 			}
 		}
 		select {
 		case <-q.signal:
+		case <-retryTimeoutCh:
+			if pendingRetry != nil {
+				if abortCompact(pendingRetry.code, pendingRetry.msg) {
+					return abortErr, true
+				}
+			}
+		case <-abortTimeoutCh:
+			return abortErr, true
 		case <-ctx.Done():
-			return classifyRPCError(ctx.Err(), "compact")
+			return classifyRPCError(ctx.Err(), "compact"), true
 		case <-rp.done:
-			return ryn.NewError(ryn.ErrProcessExited, ryn.ProviderCodex, "compact", "codex exited during compaction")
+			if abortErr != nil {
+				return abortErr, true
+			}
+			return ryn.NewError(ryn.ErrProcessExited, ryn.ProviderCodex, "compact", "codex exited during compaction"), true
 		}
 	}
 }
@@ -1108,6 +1351,126 @@ func classifyRPCError(err error, op string) error {
 
 func classifyErrorMessage(msg string) ryn.ErrorCode {
 	return adapter.ClassifyUpstreamError(msg)
+}
+
+// parseCodexErrorInfo extracts the Codex error kind (e.g. "unauthorized",
+// "usageLimitExceeded", "responseStreamDisconnected") and optional HTTP status.
+func parseCodexErrorInfo(raw json.RawMessage) (kind string, httpStatus int) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", 0
+	}
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil {
+		return s, 0
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &obj) == nil {
+		for k, v := range obj {
+			kind = k
+			var status struct {
+				HTTPStatusCode *int `json:"httpStatusCode"`
+			}
+			if json.Unmarshal(v, &status) == nil && status.HTTPStatusCode != nil {
+				httpStatus = *status.HTTPStatusCode
+			}
+			break
+		}
+	}
+	return kind, httpStatus
+}
+
+// formatTurnError combines message and additionalDetails, preferring
+// additionalDetails when message is only a generic "Reconnecting..." notice.
+func formatTurnError(e codexTurnError) string {
+	msg := strings.TrimSpace(e.Message)
+	details := strings.TrimSpace(e.AdditionalDetails)
+	if details == "" {
+		return msg
+	}
+	if msg == "" || strings.HasPrefix(strings.ToLower(msg), "reconnecting") {
+		return details
+	}
+	if strings.Contains(msg, details) {
+		return msg
+	}
+	return msg + ": " + details
+}
+
+func classifyCodexError(kind string, httpStatus int, msg string) ryn.ErrorCode {
+	if httpStatus > 0 {
+		if httpStatus == 401 || httpStatus == 402 || httpStatus == 403 || httpStatus == 429 || httpStatus >= 500 {
+			return ryn.ErrAuthOrUpstream
+		}
+		if httpStatus >= 400 && httpStatus < 500 {
+			return classifyErrorMessage(msg)
+		}
+	}
+	switch kind {
+	case "unauthorized",
+		"usageLimitExceeded",
+		"apiKeySpendLimitExceeded",
+		"projectSpendLimitExceeded",
+		"organizationSpendLimitExceeded",
+		"gatewaySpendLimitExceeded",
+		"rateLimitExceeded",
+		"flexUnavailable",
+		"serverOverloaded",
+		"internalServerError",
+		"httpConnectionFailed",
+		"responseStreamConnectionFailed",
+		"responseStreamDisconnected",
+		"responseTooManyFailedAttempts":
+		return ryn.ErrAuthOrUpstream
+	case "sessionBudgetExceeded":
+		return ryn.ErrBudgetExceeded
+	}
+	return classifyErrorMessage(msg)
+}
+
+// isNonRetryableCodexError reports whether a Codex error with willRetry=true
+// indicates a terminal auth, quota, billing, or client-request failure that
+// should fail the turn immediately rather than waiting on Codex's retry backoff
+// (which can sleep for hours on a long Retry-After header).
+func isNonRetryableCodexError(kind string, httpStatus int, msg string) bool {
+	switch httpStatus {
+	case 400, 401, 402, 403, 404, 422:
+		return true
+	}
+	switch kind {
+	case "unauthorized",
+		"usageLimitExceeded",
+		"apiKeySpendLimitExceeded",
+		"projectSpendLimitExceeded",
+		"organizationSpendLimitExceeded",
+		"gatewaySpendLimitExceeded",
+		"sessionBudgetExceeded",
+		"modelNotFound",
+		"badRequest",
+		"contextWindowExceeded",
+		"cyberPolicy",
+		"bioPolicy",
+		"misalignmentPolicyViolation",
+		"inferenceHookDenied":
+		return true
+	}
+	lower := strings.ToLower(msg)
+	for _, needle := range []string{
+		"quota",
+		"额度",
+		"insufficient balance",
+		"insufficient_balance",
+		"spend limit",
+		"usage limit",
+		"invalid api key",
+		"unauthorized",
+		"forbidden",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 type rpcResult struct {
