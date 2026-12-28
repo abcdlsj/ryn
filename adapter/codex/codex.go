@@ -152,6 +152,7 @@ type Session struct {
 
 	rpc            *rpcProcess
 	threadID       string
+	lastTotal      *tokenCounts
 	resolvedModel  string
 	sysPromptHash  string
 	turnCounter    uint64
@@ -527,7 +528,7 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 		textBuf        strings.Builder
 		reasoningBuf   strings.Builder
 		sawTextDelta   bool
-		turnUsage      ryn.Usage
+		tokens         turnTokens
 		toolStarts     = make(map[string]time.Time)
 		toolNames      = make(map[string]string)
 		budgetTripped  bool
@@ -719,34 +720,16 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 			}
 
 		case "thread/tokenUsage/updated":
-			var n struct {
-				ThreadID   string `json:"threadId"`
-				TokenUsage struct {
-					ModelContextWindow int64 `json:"modelContextWindow"`
-					Last               struct {
-						InputTokens       int64 `json:"inputTokens"`
-						CachedInputTokens int64 `json:"cachedInputTokens"`
-						OutputTokens      int64 `json:"outputTokens"`
-						ReasoningTokens   int64 `json:"reasoningTokens"`
-						TotalTokens       int64 `json:"totalTokens"`
-					} `json:"last"`
-				} `json:"tokenUsage"`
-			}
-			if json.Unmarshal(ne.params, &n) != nil || (n.ThreadID != "" && n.ThreadID != s.threadID) {
+			var n usageNotification
+			if json.Unmarshal(ne.params, &n) != nil || (n.ThreadID != "" && n.ThreadID != s.threadID) || (n.TurnID != "" && n.TurnID != turnID) {
 				return
 			}
+			if !tokens.update(n.TokenUsage, s.lastTotal) {
+				return
+			}
+			s.lastTotal = n.TokenUsage.Total
 			clearPendingRetry()
-			u := ryn.Usage{
-				InputTokens:         n.TokenUsage.Last.InputTokens,
-				CachedInputTokens:   n.TokenUsage.Last.CachedInputTokens,
-				OutputTokens:        n.TokenUsage.Last.OutputTokens,
-				ReasoningTokens:     n.TokenUsage.Last.ReasoningTokens,
-				ContextWindowTokens: n.TokenUsage.ModelContextWindow,
-			}
-			if u.ContextWindowTokens > 0 && n.TokenUsage.Last.TotalTokens > 0 {
-				u.ContextRatio = float64(n.TokenUsage.Last.TotalTokens) / float64(u.ContextWindowTokens)
-			}
-			turnUsage = u
+			u := tokens.usage
 			emit(ryn.Event{Type: ryn.EventUsage, Usage: &u})
 			for _, sig := range s.guardrails.OnUsage(u) {
 				emit(ryn.Event{
@@ -905,7 +888,7 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 	if runErr != nil {
 		errCode = ryn.CodeOf(runErr)
 	}
-	uCopy := turnUsage
+	uCopy := tokens.usage
 	emit(ryn.Event{
 		Timestamp:  endTime,
 		Type:       ryn.EventTurnCompleted,
@@ -923,7 +906,7 @@ func (s *Session) RunTurn(ctx context.Context, turn ryn.Turn) (*ryn.TurnResult, 
 		Text:       textBuf.String(),
 		Reasoning:  reasoningBuf.String(),
 		StopReason: stopReason,
-		Usage:      turnUsage,
+		Usage:      tokens.usage,
 		Metrics:    tm,
 	}
 	if s.cfg.Observer != nil {
@@ -1264,6 +1247,7 @@ func (s *Session) closeWithGrace(ctx context.Context, grace time.Duration) error
 
 func (s *Session) stopLocked(grace time.Duration) {
 	s.threadID = ""
+	s.lastTotal = nil
 	s.resolvedModel = ""
 	s.sysPromptHash = ""
 	if s.rpc != nil {

@@ -229,6 +229,8 @@
         "cached_input_tokens": { "type": "integer" },
         "output_tokens": { "type": "integer" },
         "reasoning_tokens": { "type": "integer" },
+        "cache_write_input_tokens": { "type": "integer" },
+        "context_tokens": { "type": "integer" },
         "context_window_tokens": { "type": "integer" },
         "context_ratio": { "type": "number" }
       }

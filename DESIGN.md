@@ -294,6 +294,7 @@ All 4 native adapters draw directly from battle-tested implementations in `~/Wor
    - Opt-in `.jsonl` recorder captures bidirectional raw wire frames (`dir: "in" | "out" | "stderr"`), normalized `Event`s, and session metadata.
    - Any production failure can be replayed offline in `testing/replay` to reproduce parser/state-machine bugs at **$0 LLM cost**.
 3. **Metrics Snapshot (`SessionMetrics` & `TurnMetrics`)**:
+   - Codex reports cumulative usage for the active turn. Count each request once, split cached input out of input, and keep reasoning within output. The latest request supplies `context_tokens` and the context ratio independently of the turn total.
    - Tracks TTFT (`ttft_ms`), total duration, token breakdown (`input`, `cached_input`, `output`, `reasoning`, `context_window`, `context_ratio`), tool call count & per-tool latency, steer/abort/compact/retry counts, and error code counts.
 4. **Redaction by Default**:
    - Errors, logs, and metrics labels **never** include secrets, tokens, prompt text, or raw tool output.

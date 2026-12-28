@@ -133,11 +133,38 @@ func TestHelperCodexServer(t *testing.T) {
 					"tokenUsage": map[string]any{
 						"modelContextWindow": 100000,
 						"last": map[string]any{
-							"inputTokens": 400, "cachedInputTokens": 100, "outputTokens": 50, "reasoningTokens": 20, "totalTokens": 570,
+							"inputTokens": 400, "cachedInputTokens": 100, "outputTokens": 50, "reasoningOutputTokens": 20, "totalTokens": 450,
 						},
 					},
 				}})
 				writeJSON(map[string]any{"jsonrpc": "2.0", "method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": activeTurnID, "status": "completed"}}})
+
+			case "usage":
+				counts := func(input, cached, output, reasoning int) map[string]int {
+					return map[string]int{"inputTokens": input, "cachedInputTokens": cached, "outputTokens": output, "reasoningOutputTokens": reasoning, "totalTokens": input + output}
+				}
+				send := func(id string, last, total map[string]int) {
+					writeJSON(map[string]any{"method": "thread/tokenUsage/updated", "params": map[string]any{
+						"threadId": threadID, "turnId": id, "tokenUsage": map[string]any{"last": last, "total": total, "modelContextWindow": 1000},
+					}})
+				}
+				// The first turn resumes a thread with 10k input already charged.
+				last := counts(400, 300, 20, 5)
+				first := counts(10400, 8300, 520, 105)
+				second := counts(10800, 8600, 540, 110)
+				status := "completed"
+				if turnSeq == 1 {
+					send(activeTurnID, last, first)
+					send(activeTurnID, last, first)
+					send("foreign", last, second)
+					send(activeTurnID, last, second)
+					send(activeTurnID, counts(0, 0, 0, 0), second)
+				} else {
+					send(activeTurnID, last, second)
+					send(activeTurnID, counts(100, 80, 10, 1), counts(10900, 8680, 550, 111))
+					status = "interrupted"
+				}
+				writeJSON(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": threadID, "turn": map[string]any{"id": activeTurnID, "status": status}}})
 
 			case "retry_403":
 				if turnSeq == 1 {
@@ -380,7 +407,7 @@ func TestCodexFullLifecycleRecorderAndReplay(t *testing.T) {
 	if res.Text != "echo:hello codex" || res.Reasoning != "thinking..." || res.StopReason != ryn.StopReasonEndTurn {
 		t.Fatalf("unexpected TurnResult: %+v", res)
 	}
-	if res.Usage.InputTokens != 400 || res.Usage.ContextWindowTokens != 100000 {
+	if res.Usage.InputTokens != 300 || res.Usage.CachedInputTokens != 100 || res.Usage.ContextWindowTokens != 100000 {
 		t.Fatalf("unexpected usage: %+v", res.Usage)
 	}
 	if res.Metrics.ToolCalls != 1 || res.Metrics.ToolStats["bash"].Calls != 1 {
@@ -962,4 +989,38 @@ func TestCodexAbortsNonRetryableWillRetryErrors(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestCodexUsageAcrossRequestsAndTurns(t *testing.T) {
+	cmd, env := codexHelperCmd(t, "usage")
+	sess, err := ryn.Open(context.Background(), ryn.Config{Provider: ryn.ProviderCodex, Command: cmd, Env: env, WorkDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	var events []ryn.Usage
+	run := func() (*ryn.TurnResult, error) {
+		return sess.RunTurn(context.Background(), ryn.Turn{Prompt: "usage", OnEvent: func(ev ryn.Event) {
+			if ev.Type == ryn.EventUsage {
+				events = append(events, *ev.Usage)
+			}
+		}})
+	}
+	r, err := run()
+	want := ryn.Usage{InputTokens: 200, CachedInputTokens: 600, OutputTokens: 40, ReasoningTokens: 10, ContextTokens: 420, ContextWindowTokens: 1000, ContextRatio: 0.42}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Usage != want || r.Metrics.Usage != want || len(events) != 2 || events[0].InputTokens != 100 || events[1] != want {
+		t.Fatalf("usage %+v events %+v", r.Usage, events)
+	}
+	r, err = run()
+	partial := ryn.Usage{InputTokens: 20, CachedInputTokens: 80, OutputTokens: 10, ReasoningTokens: 1, ContextTokens: 110, ContextWindowTokens: 1000, ContextRatio: 0.11}
+	if err == nil || r == nil || r.Usage != partial || len(events) != 3 {
+		t.Fatalf("interrupted usage err=%v events=%+v", err, events)
+	}
+	want.Add(partial)
+	if total := sess.Metrics().TotalUsage; total != want || total.ContextTokens != 110 {
+		t.Fatalf("total %+v", total)
+	}
 }
